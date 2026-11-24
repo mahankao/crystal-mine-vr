@@ -1,0 +1,51 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://scripts/stone_golem.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://assets/monsters/stone_golem/stone-golem.glb" id="2_model"]
+[ext_resource type="AudioStream" path="res://assets/audio/guardian_step.wav" id="3_step"]
+[ext_resource type="AudioStream" path="res://assets/audio/guardian_roar.wav" id="4_roar"]
+
+[sub_resource type="CapsuleShape3D" id="Capsule"]
+radius = 0.8
+height = 2.75
+
+[sub_resource type="AudioStreamRandomizer" id="StepRandomizer"]
+random_pitch = 1.08
+random_volume_offset_db = 1.0
+streams_count = 1
+stream_0/stream = ExtResource("3_step")
+
+[node name="StoneGolem" type="Node3D"]
+script = ExtResource("1_script")
+
+[node name="Visual" type="Node3D" parent="."]
+scale = Vector3(1.22304, 1.22304, 1.22304)
+position = Vector3(0, 0.01434, 0)
+
+[node name="StoneGolemModel" parent="Visual" instance=ExtResource("2_model")]
+
+[node name="Collision" type="Area3D" parent="."]
+collision_layer = 0
+collision_mask = 0
+monitoring = false
+monitorable = false
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Collision"]
+position = Vector3(0, 1.375, 0)
+shape = SubResource("Capsule")
+
+[node name="Footstep" type="AudioStreamPlayer3D" parent="."]
+position = Vector3(0, 0.25, 0)
+stream = SubResource("StepRandomizer")
+volume_db = 1.0
+unit_size = 7.0
+max_db = 0.0
+max_distance = 42.0
+
+[node name="Roar" type="AudioStreamPlayer3D" parent="."]
+position = Vector3(0, 2.15, 0)
+stream = ExtResource("4_roar")
+volume_db = 1.0
+unit_size = 9.0
+max_db = 0.0
+max_distance = 58.0

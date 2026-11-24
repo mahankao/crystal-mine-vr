@@ -1,0 +1,10 @@
+{
+  "device": "AMD Radeon(TM) Graphics",
+  "draw_calls": 136.0,
+  "engine": "4.7.2-stable (official)",
+  "median_frame_ms": 2.669,
+  "p95_frame_ms": 3.64,
+  "scope": "Desktop OpenGL 1280x800, animated golem and original mine; NOT a Quest benchmark",
+  "static_memory_mb": 51.3432388305664,
+  "visible_primitives": 111514.0
+}

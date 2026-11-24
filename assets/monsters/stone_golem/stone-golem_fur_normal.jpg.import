@@ -1,0 +1,44 @@
+[remap]
+
+importer="texture"
+type="CompressedTexture2D"
+uid="uid://dwr7333w7dapg"
+path.s3tc="res://.godot/imported/stone-golem_fur_normal.jpg-8102b0df7206f700b1468c738fd2d8ca.s3tc.ctex"
+metadata={
+"imported_formats": ["s3tc_bptc"],
+"vram_texture": true
+}
+generator_parameters={
+"md5": "3aa3ba461fa452242fb043d83aaf84c9"
+}
+
+[deps]
+
+source_file="res://assets/monsters/stone_golem/stone-golem_fur_normal.jpg"
+dest_files=["res://.godot/imported/stone-golem_fur_normal.jpg-8102b0df7206f700b1468c738fd2d8ca.s3tc.ctex"]
+
+[params]
+
+compress/mode=2
+compress/high_quality=false
+compress/lossy_quality=0.7
+compress/uastc_level=0
+compress/rdo_quality_loss=0.0
+compress/hdr_compression=1
+compress/normal_map=1
+compress/channel_pack=0
+mipmaps/generate=true
+mipmaps/limit=-1
+roughness/mode=1
+roughness/src_normal="res://assets/monsters/stone_golem/stone-golem_fur_normal.jpg"
+process/channel_remap/red=0
+process/channel_remap/green=1
+process/channel_remap/blue=2
+process/channel_remap/alpha=3
+process/fix_alpha_border=true
+process/premult_alpha=false
+process/normal_map_invert_y=false
+process/hdr_as_srgb=false
+process/hdr_clamp_exposure=false
+process/size_limit=0
+detect_3d/compress_to=0

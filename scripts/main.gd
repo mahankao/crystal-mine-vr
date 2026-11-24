@@ -40,6 +40,10 @@ var mat_dark: StandardMaterial3D
 var mat_wood: StandardMaterial3D
 var mat_metal: StandardMaterial3D
 var mat_gold: StandardMaterial3D
+var guardian: Node3D
+var xr_rig: XROrigin3D
+var xr_active := false
+var xr_hud: Label3D
 
 func _ready() -> void:
   layout = Layout.build()
@@ -72,13 +76,20 @@ func _ready() -> void:
   marker.mesh = arrow
   marker.material_override = _mat(Color("f8c47c"), 0.1, true)
   add_child(marker)
+  _make_xr_rig()
+  guardian = $GuardianEncounter
+  guardian.configure(self)
   _arrive()
 
 func _process(delta: float) -> void:
+  if is_instance_valid(guardian):
+    guardian.advance(delta)
   if not finished:
     elapsed += delta
-  if moving:
+  if moving and not guardian.freezes_cart():
     var braking_speed := sqrt(maxf(0.0, 2.0 * ACCELERATION * (travel_length - travel_distance)))
+    if guardian.state == "braking":
+      braking_speed = 0.0
     speed = move_toward(speed, minf(SPEED, braking_speed), ACCELERATION * delta)
     var step := minf(speed * delta, travel_length - travel_distance)
     travel_distance += step
@@ -96,10 +107,13 @@ func _process(delta: float) -> void:
       previous_node = current_node
       current_node = target_node
       _arrive()
+  marker.visible = not moving and not finished and not guardian.blocks_controls()
   _update_ui()
 
 func _unhandled_key_input(event: InputEvent) -> void:
   if not event is InputEventKey or not event.pressed or event.echo:
+    return
+  if guardian.handle_key(event):
     return
   match event.keycode:
     KEY_A, KEY_LEFT:
@@ -119,10 +133,13 @@ func _unhandled_key_input(event: InputEvent) -> void:
     KEY_R:
       get_tree().reload_current_scene()
     KEY_F:
-      camera.rotation = Vector3.ZERO
+      if not xr_active:
+        camera.rotation = Vector3.ZERO
 
 func _unhandled_input(event: InputEvent) -> void:
-  if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+  if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+    guardian.select_with_mouse(event.position)
+  if not xr_active and event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
     camera.rotation.y = clampf(camera.rotation.y - event.relative.x * 0.003, -PI * 0.85, PI * 0.85)
     camera.rotation.x = clampf(camera.rotation.x - event.relative.y * 0.003, -0.65, 0.65)
 
@@ -182,6 +199,7 @@ func _arrive() -> void:
   if current_node == layout.exit:
     if crystals >= CRYSTAL_GOAL:
       finished = true
+      guardian.escape()
       _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м · R — новая поездка" % [crystals, total_distance])
     else:
       _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
@@ -215,6 +233,7 @@ func _mine() -> void:
     return
   remaining[current_node] -= 1
   crystals += 1
+  guardian.record_crystal(current_node)
   var deposit: Node3D = ore_nodes[current_node]
   deposit.get_child(remaining[current_node]).visible = false
   if pick_tween and pick_tween.is_running():
@@ -223,6 +242,8 @@ func _mine() -> void:
   pick_tween = create_tween()
   pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
   pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
+  if guardian.state == "awakening":
+    return
   if current_node == layout.entrance:
     _set_status("Получилось! Первый кристалл собран. W — ехать; A / D — выбирать путь. Для выхода нужно 9 кристаллов.")
     return
@@ -313,7 +334,9 @@ func _make_ui() -> void:
 
 func _update_ui() -> void:
   hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
-  if moving:
+  if guardian.blocks_controls():
+    info.text = "Хранитель шахты · %s" % {"braking": "плавная остановка", "approaching": "приближается", "trial": "испытание памяти — %.0f с" % ceilf(guardian.memory.time_remaining), "reward": "защитная руна", "banishing": "испытание пройдено", "attacking": "неверный ответ", "defeat": "поражение"}.get(guardian.state, "")
+  elif moving:
     info.text = "В пути · ещё %.0f м · %.1f м/с" % [travel_length - travel_distance, speed]
   elif finished:
     info.text = "Поверхность · исследовано %d из %d остановок" % [visited.size(), layout.points.size()]
@@ -326,6 +349,48 @@ func _update_ui() -> void:
       var text := _direction_name(id) + known
       labels.append("[ %s ]" % text if i == selected_index else text)
     info.text = "%s   |   %s" % [layout.names[current_node], "     ".join(labels)]
+  if xr_active:
+    xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
+    xr_hud.text = "%d / %d кристаллов\n%s\n%s" % [crystals, CRYSTAL_GOAL, info.text, status.text]
+
+func get_view_camera() -> Camera3D:
+  return xr_rig.get_view_camera() if xr_active else camera
+
+func _make_xr_rig() -> void:
+  xr_rig = preload("res://scenes/XRRig.tscn").instantiate()
+  xr_rig.position = Vector3(0, 0.45, 0.63)
+  cart.add_child(xr_rig)
+  xr_active = xr_rig.try_initialize()
+  xr_rig.depart_requested.connect(_xr_depart)
+  xr_rig.route_step_requested.connect(_xr_route_step)
+  xr_rig.mine_requested.connect(_xr_mine)
+  xr_rig.choice_requested.connect(func(index: int): guardian.submit_answer(index))
+  if xr_active:
+    $DesktopHUD.hide()
+    pickaxe.reparent(xr_rig.right_hand, false)
+    pickaxe.position = Vector3(0, -0.05, -0.1)
+    xr_hud = Label3D.new()
+    xr_hud.pixel_size = 0.0008
+    xr_hud.font_size = 26
+    xr_hud.width = 850
+    xr_hud.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    xr_hud.position = Vector3(0, -0.33, -0.85)
+    get_view_camera().add_child(xr_hud)
+
+func _xr_depart() -> void:
+  if guardian.state == "defeat":
+    get_tree().reload_current_scene()
+  elif not moving and not finished and not guardian.blocks_controls():
+    _depart()
+
+func _xr_route_step(step: int) -> void:
+  if not moving and not finished and not guardian.blocks_controls():
+    selected_index = posmod(selected_index + step, _options().size())
+    _update_marker()
+
+func _xr_mine() -> void:
+  if not moving and not finished and not guardian.blocks_controls():
+    _mine()
 
 func _set_status(message: String) -> void:
   if status:

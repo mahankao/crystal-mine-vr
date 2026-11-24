@@ -2,9 +2,12 @@
 
 [ext_resource type="Script" uid="uid://sfjqyjqgsamf" path="res://scripts/main.gd" id="1"]
 [ext_resource type="PackedScene" path="res://scenes/mine_environment.tscn" id="2"]
+[ext_resource type="PackedScene" path="res://scenes/GuardianEncounter.tscn" id="3"]
 
 [node name="MineGame" type="Node3D" unique_id=949337192]
 script = ExtResource("1")
 
 [node name="ModularMine" parent="." unique_id=679580780 instance=ExtResource("2")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0051888973, -0.26861382, -0.113235116)
+
+[node name="GuardianEncounter" parent="." instance=ExtResource("3")]

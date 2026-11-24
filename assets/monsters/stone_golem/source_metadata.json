@@ -1,0 +1,181 @@
+{
+  "asset": {
+    "generator": "glTF-Transform v4.5.1",
+    "version": "2.0",
+    "copyright": "\"Stone Golem\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0",
+    "extras": {
+      "title": "Stone Golem",
+      "author": "vinish.dev",
+      "license": "CC BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "source": "https://vinish.dev/free-3d-models/",
+      "credit": "\"Stone Golem\" by vinish.dev (https://vinish.dev/free-3d-models/), CC BY 4.0"
+    }
+  },
+  "animations": [
+    {
+      "name": "Idle",
+      "duration": 3
+    },
+    {
+      "name": "Walk",
+      "duration": 1.7000000476837158
+    },
+    {
+      "name": "Run",
+      "duration": 0.949999988079071
+    },
+    {
+      "name": "Attack",
+      "duration": 1.5
+    },
+    {
+      "name": "Roar",
+      "duration": 2.5999999046325684
+    },
+    {
+      "name": "Die",
+      "duration": 2.200000047683716
+    }
+  ],
+  "materials": [
+    {
+      "name": "Rock",
+      "pbrMetallicRoughness": {
+        "roughnessFactor": 0.9,
+        "metallicFactor": 0,
+        "baseColorTexture": {
+          "index": 0
+        }
+      },
+      "normalTexture": {
+        "index": 1
+      }
+    },
+    {
+      "name": "Fur",
+      "pbrMetallicRoughness": {
+        "roughnessFactor": 0.8,
+        "metallicFactor": 0,
+        "baseColorTexture": {
+          "index": 2
+        }
+      },
+      "normalTexture": {
+        "index": 3
+      }
+    },
+    {
+      "name": "Glow_Core",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.014443843596092545,
+          0.03189603307301153,
+          0.042311410620809675,
+          1
+        ],
+        "roughnessFactor": 0.4,
+        "metallicFactor": 0
+      },
+      "emissiveFactor": [
+        0.028426039504420793,
+        0.6307571363461468,
+        0.8069522576692516
+      ]
+    },
+    {
+      "name": "Crystal",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.11443537382697373,
+          0.4851499400560704,
+          0.6038273388553378,
+          1
+        ],
+        "roughnessFactor": 0.08,
+        "metallicFactor": 0
+      },
+      "emissiveFactor": [
+        0.003676507324047436,
+        0.06847816984440017,
+        0.09758734714186246
+      ],
+      "extensions": {
+        "KHR_materials_clearcoat": {
+          "clearcoatFactor": 1,
+          "clearcoatRoughnessFactor": 0.03
+        }
+      }
+    }
+  ],
+  "bounds": [
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 36401,
+      "max": [
+        0.9487099051475525,
+        2.310694694519043,
+        0.4424002766609192
+      ],
+      "min": [
+        -0.9203387498855591,
+        0,
+        -0.3720036745071411
+      ],
+      "bufferView": 4,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 12784,
+      "max": [
+        0.8253453373908997,
+        2.330249786376953,
+        0.41160595417022705
+      ],
+      "min": [
+        -0.9450715780258179,
+        1.1787617206573486,
+        -0.3490041494369507
+      ],
+      "bufferView": 6,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 2556,
+      "max": [
+        0.8402000069618225,
+        2.134077548980713,
+        0.4000900685787201
+      ],
+      "min": [
+        -0.8402000069618225,
+        0.10327744483947754,
+        -0.12999999523162842
+      ],
+      "bufferView": 7,
+      "byteOffset": 0
+    },
+    {
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 432,
+      "max": [
+        0.8239639401435852,
+        2.2434496879577637,
+        -0.007356300484389067
+      ],
+      "min": [
+        -0.8239639401435852,
+        1.8057867288589478,
+        -0.5599775314331055
+      ],
+      "bufferView": 8,
+      "byteOffset": 0
+    }
+  ]
+}
