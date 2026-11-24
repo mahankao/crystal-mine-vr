@@ -1,0 +1,31 @@
+# Godot generated cache
+.godot/
+*.tmp
+*.temp
+
+# Local backups, browser downloads and automation traces
+.backups/
+.playwright-mcp/
+.superpowers/
+
+# Local editor and OS state
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+__pycache__/
+*.pyc
+
+# Credentials and local environment overrides
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+
+# Build output
+build/
+builds/
+exports/

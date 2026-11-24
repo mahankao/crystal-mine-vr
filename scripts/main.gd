@@ -1,0 +1,434 @@
+extends Node3D
+
+const Layout = preload("res://scripts/mine_layout.gd")
+const Builder = preload("res://scripts/mine_builder.gd")
+const PICKAXE_MODEL = preload("res://assets/creative_trio/pickaxe.glb")
+const SPEED := 2.8
+const ACCELERATION := 1.2
+const CRYSTAL_GOAL := 9
+
+var layout: Dictionary
+var neighbors := {}
+var current_node := 0
+var previous_node := -1
+var selected_index := 0
+var target_node := -1
+var moving := false
+var travel_points := PackedVector3Array()
+var travel_distances := PackedFloat32Array()
+var travel_length := 1.0
+var travel_distance := 0.0
+var travel_segment := 0
+var speed := 0.0
+var total_distance := 0.0
+var elapsed := 0.0
+var crystals := 0
+var remaining := {}
+var visited := {}
+var cart: Node3D
+var camera: Camera3D
+var pickaxe: Node3D
+var pick_tween: Tween
+var hud: Label
+var info: Label
+var status: Label
+var ore_nodes := {}
+var finished := false
+var lamp: OmniLight3D
+var marker: MeshInstance3D
+var mat_dark: StandardMaterial3D
+var mat_wood: StandardMaterial3D
+var mat_metal: StandardMaterial3D
+var mat_gold: StandardMaterial3D
+
+func _ready() -> void:
+  layout = Layout.build()
+  current_node = layout.entrance
+  for id in layout.points:
+    neighbors[id] = []
+  for edge in layout.edges:
+    neighbors[edge[0]].append(edge[1])
+    neighbors[edge[1]].append(edge[0])
+  for id in layout.ore:
+    remaining[id] = layout.ore[id][1]
+  mat_dark = _mat(Color("1d2025"))
+  mat_wood = _mat(Color("594533"))
+  mat_metal = _mat(Color("74808a"), 0.55)
+  mat_gold = _mat(Color("c89850"), 0.3)
+  _make_environment()
+  var builder := Builder.new()
+  builder.load_library()
+  if not has_node("ModularMine"):
+    add_child(builder.build(layout))
+  mat_wood = builder.meshes["Wood"].surface_get_material(0).duplicate()
+  mat_wood.albedo_color = Color("7b6b58")
+  _make_cart()
+  _make_ore()
+  _make_ui()
+  marker = MeshInstance3D.new()
+  marker.name = "SelectedTrackMarker"
+  var arrow := PrismMesh.new()
+  arrow.size = Vector3(0.5, 0.06, 0.85)
+  marker.mesh = arrow
+  marker.material_override = _mat(Color("f8c47c"), 0.1, true)
+  add_child(marker)
+  _arrive()
+
+func _process(delta: float) -> void:
+  if not finished:
+    elapsed += delta
+  if moving:
+    var braking_speed := sqrt(maxf(0.0, 2.0 * ACCELERATION * (travel_length - travel_distance)))
+    speed = move_toward(speed, minf(SPEED, braking_speed), ACCELERATION * delta)
+    var step := minf(speed * delta, travel_length - travel_distance)
+    travel_distance += step
+    total_distance += step
+    while travel_segment < travel_points.size() - 2 and travel_distances[travel_segment + 1] < travel_distance:
+      travel_segment += 1
+    var segment_length := travel_distances[travel_segment + 1] - travel_distances[travel_segment]
+    var fraction := clampf((travel_distance - travel_distances[travel_segment]) / segment_length, 0, 1)
+    cart.position = travel_points[travel_segment].lerp(travel_points[travel_segment + 1], fraction)
+    var ahead := (travel_points[travel_segment + 1] - travel_points[travel_segment]).normalized()
+    cart.rotation.y = lerp_angle(cart.rotation.y, atan2(-ahead.x, -ahead.z), minf(1.0, delta * 3.0))
+    if travel_length - travel_distance < 0.015:
+      moving = false
+      speed = 0.0
+      previous_node = current_node
+      current_node = target_node
+      _arrive()
+  _update_ui()
+
+func _unhandled_key_input(event: InputEvent) -> void:
+  if not event is InputEventKey or not event.pressed or event.echo:
+    return
+  match event.keycode:
+    KEY_A, KEY_LEFT:
+      if not moving and not finished:
+        selected_index = posmod(selected_index - 1, _options().size())
+        _update_marker()
+    KEY_D, KEY_RIGHT:
+      if not moving and not finished:
+        selected_index = posmod(selected_index + 1, _options().size())
+        _update_marker()
+    KEY_W, KEY_UP:
+      if not moving and not finished:
+        _depart()
+    KEY_E, KEY_SPACE:
+      if not moving and not finished:
+        _mine()
+    KEY_R:
+      get_tree().reload_current_scene()
+    KEY_F:
+      camera.rotation = Vector3.ZERO
+
+func _unhandled_input(event: InputEvent) -> void:
+  if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+    camera.rotation.y = clampf(camera.rotation.y - event.relative.x * 0.003, -PI * 0.85, PI * 0.85)
+    camera.rotation.x = clampf(camera.rotation.x - event.relative.y * 0.003, -0.65, 0.65)
+
+func _options() -> Array:
+  var choices: Array = neighbors[current_node].duplicate()
+  choices.sort_custom(func(a: int, b: int) -> bool: return _relative_angle(a) < _relative_angle(b))
+  return choices
+
+func _route_to(id: int) -> PackedVector3Array:
+  var route: PackedVector3Array = layout.routes[Layout.edge_key(current_node, id)].duplicate()
+  if current_node > id:
+    route.reverse()
+  return route
+
+func _relative_angle(id: int) -> float:
+  var route := _route_to(id)
+  var direction := route[mini(5, route.size() - 1)] - route[0]
+  return wrapf(cart.rotation.y - atan2(-direction.x, -direction.z), -PI, PI)
+
+func _direction_name(id: int) -> String:
+  var angle := _relative_angle(id)
+  if absf(angle) > 2.3:
+    return "↶ НАЗАД"
+  if absf(angle) < 0.6:
+    return "↑ ПРЯМО"
+  return "← НАЛЕВО" if angle < 0 else "НАПРАВО →"
+
+func _depart() -> void:
+  var choices := _options()
+  if choices.is_empty():
+    return
+  target_node = choices[selected_index]
+  travel_points = _route_to(target_node)
+  travel_distances = PackedFloat32Array([0.0])
+  travel_length = 0.0
+  for i in range(1, travel_points.size()):
+    travel_length += travel_points[i - 1].distance_to(travel_points[i])
+    travel_distances.append(travel_length)
+  travel_distance = 0.0
+  travel_segment = 0
+  speed = 0.0
+  moving = true
+  marker.visible = false
+  _set_status("Едем до следующей развилки или забоя. Цветной свет указывает на кристаллы.")
+
+func _arrive() -> void:
+  cart.position = layout.points[current_node]
+  visited[current_node] = true
+  var choices := _options()
+  selected_index = 0
+  var smallest_angle := INF
+  for i in range(choices.size()):
+    var angle := absf(_relative_angle(choices[i]))
+    if angle < smallest_angle:
+      smallest_angle = angle
+      selected_index = i
+  if current_node == layout.exit:
+    if crystals >= CRYSTAL_GOAL:
+      finished = true
+      _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м · R — новая поездка" % [crystals, total_distance])
+    else:
+      _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
+  elif current_node == layout.entrance:
+    if remaining[current_node] > 0:
+      _set_status("Первый кристалл впереди справа! E / Пробел — ударить киркой и собрать. W — отправиться в шахту.")
+    else:
+      _set_status("Первый кристалл собран. Найдите ещё кристаллы в забоях и дальний выход. W — ехать.")
+  elif current_node in layout.ore:
+    _set_status("%s · E / Пробел — собрать кристалл. W — вернуться из забоя." % layout.ore[current_node][0] if remaining[current_node] > 0 else "Кристалл уже собран. W — вернуться к развилке.")
+  else:
+    _set_status("Развилка · A / D — выбрать рельсы · W — ехать. Знакомые штольни отмечены в списке.")
+  _update_marker()
+
+func _update_marker() -> void:
+  marker.visible = not moving and not finished
+  var choices := _options()
+  if choices.is_empty():
+    return
+  var route := _route_to(choices[selected_index])
+  var direction := (route[mini(6, route.size() - 1)] - route[0]).normalized()
+  marker.position = cart.position + direction * 2.15 + Vector3.UP * 0.34
+  marker.rotation.y = atan2(-direction.x, -direction.z)
+
+func _mine() -> void:
+  if current_node not in layout.ore:
+    _set_status("Здесь нет залежи. Ищите боковые забои с цветными отблесками.")
+    return
+  if remaining[current_node] <= 0:
+    _set_status("Этот кристалл уже собран. W — ехать дальше.")
+    return
+  remaining[current_node] -= 1
+  crystals += 1
+  var deposit: Node3D = ore_nodes[current_node]
+  deposit.get_child(remaining[current_node]).visible = false
+  if pick_tween and pick_tween.is_running():
+    pick_tween.kill()
+  pickaxe.rotation_degrees = Vector3(-25, -15, -25)
+  pick_tween = create_tween()
+  pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
+  pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
+  if current_node == layout.entrance:
+    _set_status("Получилось! Первый кристалл собран. W — ехать; A / D — выбирать путь. Для выхода нужно 9 кристаллов.")
+    return
+  _set_status("+1 %s · %d / %d. %s" % [layout.ore[current_node][0], crystals, CRYSTAL_GOAL, "Теперь найдите дальний выход!" if crystals >= CRYSTAL_GOAL else "Исследуйте другие забои."])
+
+func _make_environment() -> void:
+  var world := WorldEnvironment.new()
+  world.name = "MineAtmosphere"
+  var env := Environment.new()
+  env.background_mode = Environment.BG_COLOR
+  env.background_color = Color("080b10")
+  env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+  env.ambient_light_color = Color("93a6b7")
+  env.ambient_light_energy = 0.38
+  env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+  env.fog_enabled = true
+  env.fog_light_color = Color("151b22")
+  env.fog_density = 0.012
+  world.environment = env
+  add_child(world)
+
+func _make_ore() -> void:
+  for id in layout.ore:
+    var cell: Vector2i = layout.station_cells[id]
+    var neighbor: Vector2i = layout.cells[cell][0]
+    var into_wall := (Layout.world(cell) - Layout.world(neighbor)).normalized()
+    var deposit := Node3D.new()
+    deposit.name = "Deposit_%d" % id
+    deposit.position = layout.points[id] + into_wall * 2.0
+    if id == layout.entrance:
+      into_wall = Vector3.FORWARD
+      deposit.position = layout.points[id] + Vector3(1.6, 0, -2.0)
+    deposit.rotation.y = atan2(-into_wall.x, -into_wall.z)
+    add_child(deposit)
+    ore_nodes[id] = deposit
+    var color: Color = layout.ore[id][2]
+    for i in range(int(layout.ore[id][1])):
+      var crystal := Node3D.new()
+      crystal.name = "Crystal_%d" % i
+      crystal.position = Vector3(0, 0.9, 0)
+      deposit.add_child(crystal)
+      _crystal_mesh(crystal, Vector3.ZERO, 0.42, 1.35, color)
+    var light := OmniLight3D.new()
+    light.position = deposit.position + Vector3.UP * 1.4 - into_wall
+    light.light_color = color
+    light.light_energy = 2.2
+    light.omni_range = 12.0
+    add_child(light)
+
+func _make_ui() -> void:
+  var layer := CanvasLayer.new()
+  layer.name = "DesktopHUD"
+  add_child(layer)
+  var panel := PanelContainer.new()
+  panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+  panel.offset_top = -148
+  panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+  var style := StyleBoxFlat.new()
+  style.bg_color = Color(0.025, 0.035, 0.045, 0.9)
+  style.border_color = Color("b48a51")
+  style.border_width_top = 2
+  style.content_margin_top = 10
+  style.content_margin_left = 20
+  style.content_margin_right = 20
+  panel.add_theme_stylebox_override("panel", style)
+  layer.add_child(panel)
+  var stack := VBoxContainer.new()
+  stack.add_theme_constant_override("separation", 7)
+  panel.add_child(stack)
+  hud = Label.new()
+  hud.add_theme_color_override("font_color", Color("e9c896"))
+  hud.add_theme_font_size_override("font_size", 20)
+  stack.add_child(hud)
+  info = Label.new()
+  info.add_theme_font_size_override("font_size", 16)
+  info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+  stack.add_child(info)
+  status = Label.new()
+  status.add_theme_color_override("font_color", Color("b9c9cd"))
+  status.add_theme_font_size_override("font_size", 15)
+  status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+  stack.add_child(status)
+  var legend := Label.new()
+  legend.text = "W — ехать   A / D — путь   E / Пробел — кирка   ПКМ — осмотреться   F — взгляд вперёд   R — заново"
+  legend.add_theme_font_size_override("font_size", 14)
+  legend.add_theme_color_override("font_color", Color("829397"))
+  stack.add_child(legend)
+
+func _update_ui() -> void:
+  hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
+  if moving:
+    info.text = "В пути · ещё %.0f м · %.1f м/с" % [travel_length - travel_distance, speed]
+  elif finished:
+    info.text = "Поверхность · исследовано %d из %d остановок" % [visited.size(), layout.points.size()]
+  else:
+    var choices := _options()
+    var labels := PackedStringArray()
+    for i in range(choices.size()):
+      var id: int = choices[i]
+      var known := " · знакомый путь" if visited.has(id) else " · не исследован"
+      var text := _direction_name(id) + known
+      labels.append("[ %s ]" % text if i == selected_index else text)
+    info.text = "%s   |   %s" % [layout.names[current_node], "     ".join(labels)]
+
+func _set_status(message: String) -> void:
+  if status:
+    status.text = message
+
+
+func _make_cart() -> void:
+  cart = Node3D.new()
+  cart.name = "Minecart"
+  cart.position = layout.points[layout.entrance]
+  add_child(cart)
+  _box(cart, Vector3(0, 0.55, 0), Vector3(1.65, 0.24, 2.45), mat_metal)
+  _box(cart, Vector3(0, 0.91, 1.1), Vector3(1.75, 0.76, 0.18), mat_wood)
+  for x in [-0.83, 0.83]:
+    _box(cart, Vector3(x, 0.88, 0), Vector3(0.16, 0.75, 2.4), mat_wood)
+  _box(cart, Vector3(0, 0.95, -1.15), Vector3(1.75, 0.7, 0.16), mat_wood)
+  for x in [-0.9, 0.9]:
+    for z in [-0.76, 0.76]:
+      var wheel := MeshInstance3D.new()
+      var cylinder := CylinderMesh.new()
+      cylinder.top_radius = 0.3
+      cylinder.bottom_radius = 0.3
+      cylinder.height = 0.17
+      cylinder.radial_segments = 12
+      wheel.mesh = cylinder
+      wheel.material_override = mat_dark
+      wheel.rotation.z = PI / 2.0
+      wheel.position = Vector3(x, 0.52, z)
+      cart.add_child(wheel)
+  _box(cart, Vector3(0, 0.79, 0.3), Vector3(1.25, 0.12, 0.75), mat_wood)
+  var handle := _box(cart, Vector3(-0.38, 1.2, -0.55), Vector3(0.1, 0.68, 0.12), mat_metal)
+  handle.rotation.x = 0.4
+  _box(cart, Vector3(-0.38, 1.53, -0.64), Vector3(0.48, 0.12, 0.14), mat_gold)
+  camera = Camera3D.new()
+  camera.name = "DesktopCamera"
+  camera.position = Vector3(0, 1.63, 0.63)
+  camera.current = true
+  camera.fov = 95.0
+  cart.add_child(camera)
+  pickaxe = Node3D.new()
+  pickaxe.name = "Pickaxe"
+  pickaxe.position = Vector3(0.56, -0.35, -0.9)
+  pickaxe.scale = Vector3.ONE * 0.72
+  pickaxe.rotation_degrees = Vector3(-25, -15, -25)
+  camera.add_child(pickaxe)
+  var model: Node3D = PICKAXE_MODEL.instantiate()
+  model.name = "CreativeTrioPickaxe"
+  # The supplied model's handle points along +Z; stand it up and place
+  # its grip at the existing animated pivot. Preserve its source materials.
+  model.rotation_degrees.x = 90.0
+  model.scale = Vector3.ONE * 0.55
+  model.position.y = 0.46
+  pickaxe.add_child(model)
+  lamp = OmniLight3D.new()
+  lamp.position = Vector3(0, 1.9, -0.4)
+  lamp.light_color = Color("e9e2cd")
+  lamp.light_energy = 1.5
+  lamp.omni_range = 16
+  cart.add_child(lamp)
+
+func _crystal_mesh(parent: Node3D, at: Vector3, radius: float, height: float, color: Color) -> void:
+  var surface := SurfaceTool.new()
+  surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+  var sides := 6
+  var bottom := at + Vector3(0, 0.04, 0)
+  var middle := at + Vector3(0, height * 0.69, 0)
+  var top := at + Vector3(0, height, 0)
+  for j in range(sides):
+    var a := TAU * float(j) / float(sides)
+    var b := TAU * float(j + 1) / float(sides)
+    var va := middle + Vector3(cos(a) * radius, 0, sin(a) * radius)
+    var vb := middle + Vector3(cos(b) * radius, 0, sin(b) * radius)
+    for tri in [[bottom, vb, va], [va, vb, top]]:
+      for v in tri:
+        surface.set_color(color.lightened(0.14) if j % 3 == 0 else color.darkened(0.12) if j % 3 == 1 else color)
+        surface.add_vertex(v)
+  surface.generate_normals()
+  var mesh_instance := MeshInstance3D.new()
+  mesh_instance.mesh = surface.commit()
+  var material := _mat(color, 0.05, true)
+  material.vertex_color_use_as_albedo = true
+  material.emission_energy_multiplier = 0.85
+  material.cull_mode = BaseMaterial3D.CULL_DISABLED
+  mesh_instance.material_override = material
+  parent.add_child(mesh_instance)
+
+func _box(parent: Node3D, p: Vector3, dimensions: Vector3, material: Material) -> MeshInstance3D:
+  var instance := MeshInstance3D.new()
+  var mesh := BoxMesh.new()
+  mesh.size = dimensions
+  instance.mesh = mesh
+  instance.position = p
+  instance.material_override = material
+  parent.add_child(instance)
+  return instance
+
+func _mat(color: Color, metallic := 0.0, glow := false) -> StandardMaterial3D:
+  var material := StandardMaterial3D.new()
+  material.albedo_color = color
+  material.roughness = 0.78
+  material.metallic = metallic
+  if glow:
+    material.emission_enabled = true
+    material.emission = color
+    material.emission_energy_multiplier = 1.4
+  return material
