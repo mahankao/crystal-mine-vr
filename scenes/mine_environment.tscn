@@ -1751,7 +1751,7 @@ transform = Transform3D(2, 0, 0, 0, 2, 0, 0, 0, 2, 12, 3, -24)
 mesh = SubResource("ArrayMesh_hhnco")
 
 [node name="@MeshInstance3D@62" type="MeshInstance3D" parent="." unique_id=1406547424]
-transform = Transform3D(1, 0, 0, 0, 1.8, 0, 0, 0, 1, 0.6343317, 2.7, -21.52)
+transform = Transform3D(1, 0, 0, 0, 1.8, 0, 0, 0, 1, 2.48, 2.7, -21.52)
 mesh = SubResource("ArrayMesh_yrcsy")
 
 [node name="@MeshInstance3D@63" type="MeshInstance3D" parent="." unique_id=2043771970]

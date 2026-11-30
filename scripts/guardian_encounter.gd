@@ -32,6 +32,7 @@ var repath_clock := 0.0
 var blocked_clock := 0.0
 var approach_target := Vector3.ZERO
 var approach_offset := 1.4
+var approach_attempt := 0
 var trial_root: Node3D
 var trial_label: Label3D
 var choices: Array[Node3D] = []
@@ -48,6 +49,8 @@ var pending_mouse := false
 var mouse_position := Vector2.ZERO
 var scenery: Array[Dictionary] = []
 var culling_clock := 0.0
+var player_guard: AnimatableBody3D
+var head_guard: AnimatableBody3D
 
 func configure(owner_game: Node3D) -> void:
   game = owner_game
@@ -56,10 +59,36 @@ func configure(owner_game: Node3D) -> void:
   body = CharacterBody3D.new()
   body.name = "GuardianBody"
   body.collision_layer = 8
-  body.collision_mask = 2
+  body.collision_mask = 2 | 16 | 32
   body.floor_snap_length = 0.5
   body.safe_margin = 0.02
   add_child(body)
+  player_guard = AnimatableBody3D.new()
+  player_guard.name = "SeatedPlayerExclusion"
+  player_guard.collision_layer = 32
+  player_guard.collision_mask = 0
+  player_guard.sync_to_physics = false
+  add_child(player_guard)
+  var guard_shape := CollisionShape3D.new()
+  var guard_capsule := CapsuleShape3D.new()
+  guard_capsule.radius = 0.95
+  guard_capsule.height = 2.6
+  guard_shape.shape = guard_capsule
+  guard_shape.position.y = 1.3
+  player_guard.add_child(guard_shape)
+  head_guard = AnimatableBody3D.new()
+  head_guard.name = "TrackedHeadExclusion"
+  head_guard.collision_layer = 32
+  head_guard.collision_mask = 0
+  head_guard.sync_to_physics = false
+  add_child(head_guard)
+  var head_shape := CollisionShape3D.new()
+  var head_sphere := SphereShape3D.new()
+  head_sphere.radius = 0.24
+  head_shape.shape = head_sphere
+  head_guard.add_child(head_shape)
+  player_guard.global_position = game.cart.global_position
+  head_guard.global_position = game.get_view_camera().global_position
   var shape := CollisionShape3D.new()
   var capsule := CapsuleShape3D.new()
   capsule.radius = 0.8
@@ -156,7 +185,8 @@ func advance(delta: float) -> void:
     if repath_clock >= repath_interval:
       repath_clock = 0.0
       _repath(game.cart.global_position)
-    if path_distance <= capture_distance and body.global_position.distance_to(game.cart.global_position) <= capture_distance + 0.5:
+    var catch_radius := _capture_radius()
+    if path_distance <= catch_radius and body.global_position.distance_to(game.cart.global_position) <= catch_radius + 0.5:
       capture()
   elif state == "braking":
     pass # Position queries and approach planning run on the physics tick.
@@ -192,6 +222,8 @@ func advance(delta: float) -> void:
 func _physics_process(delta: float) -> void:
   if game == null or state not in ["awakening", "chasing", "braking", "approaching", "trial", "reward", "attacking"]:
     return
+  player_guard.global_position = game.cart.global_position
+  head_guard.global_position = game.get_view_camera().global_position
   if pending_mouse:
     pending_mouse = false
     _perform_mouse_pick(mouse_position)
@@ -212,6 +244,16 @@ func _physics_process(delta: float) -> void:
     if offset.length() > 0.04:
       body.rotation.y = lerp_angle(body.rotation.y, _yaw_to(offset), minf(1.0, delta * 6.0))
   var old := body.global_position
+  var blocked_by_player := false
+  if state == "chasing" and _motion_near_player(old, old + desired * delta, _capture_radius()):
+    var eye := Vector3.UP * 1.4
+    var sight := PhysicsRayQueryParameters3D.create(old + eye, game.cart.global_position + eye, 2 | 16)
+    if get_world_3d().direct_space_state.intersect_ray(sight).is_empty():
+      capture()
+      desired = Vector3.ZERO
+  elif state == "approaching" and _motion_near_player(old, old + desired * delta, 1.75):
+    blocked_by_player = true
+    desired = Vector3.ZERO
   body.velocity = Vector3(desired.x, body.velocity.y - 9.8 * delta, desired.z)
   body.move_and_slide()
   var travelled := Vector2(body.position.x - old.x, body.position.z - old.z).length()
@@ -225,13 +267,17 @@ func _physics_process(delta: float) -> void:
     remaining.y = 0
     if remaining.length() < 0.3:
       begin_trial()
-    elif desired.length() > 0.1 and travelled < 0.002:
+    elif (desired.length() > 0.1 or blocked_by_player) and travelled < 0.002:
       blocked_clock += delta
       if blocked_clock > 0.7:
-        # A tight turn can obstruct the side passing lane. Return to the
-        # collision-checked centre rail continuously, never teleport.
-        approach_offset = 0.0
-        _repath(approach_target)
+        # Never fall back through the seated player. Try the other side,
+        # then conduct the same trial from the last safe nearby position.
+        if approach_attempt == 0:
+          approach_attempt = 1
+          approach_offset = -1.9
+          _repath(approach_target)
+        else:
+          begin_trial()
         blocked_clock = 0.0
     else:
       blocked_clock = 0.0
@@ -239,13 +285,15 @@ func _physics_process(delta: float) -> void:
 func _repath(destination: Vector3) -> void:
   chase_path = navigator.find_path(body.global_position, destination)
   if state == "approaching":
+    var base_path := chase_path.duplicate()
     for i in range(chase_path.size()):
-      var before := chase_path[maxi(0, i - 1)]
-      var after := chase_path[mini(chase_path.size() - 1, i + 1)]
+      var before := base_path[maxi(0, i - 1)]
+      var after := base_path[mini(base_path.size() - 1, i + 1)]
       var direction := (after - before).normalized()
       var side := Vector3(-direction.z, 0, direction.x)
-      var distance_to_end := chase_path[i].distance_to(destination)
-      chase_path[i] += side * approach_offset * clampf(distance_to_end / 2.0, 0, 1)
+      var passed: float = (chase_path[i] - game.cart.global_position).dot((destination - game.cart.global_position).normalized())
+      var lateral := sqrt(maxf(0.0, approach_offset * approach_offset - passed * passed))
+      chase_path[i] += side * signf(approach_offset) * lateral
     chase_path.append(destination)
   path_index = 0
   if chase_path.size() > 1 and body.global_position.distance_to(chase_path[0]) < 0.65:
@@ -261,7 +309,8 @@ func capture() -> void:
 
 func _prepare_approach() -> void:
   approach_target = _viewer_front_position()
-  approach_offset = 1.4
+  approach_offset = 1.9
+  approach_attempt = 0
   golem.play_state("walk")
   _set_state("approaching")
   _repath(approach_target)
@@ -278,14 +327,14 @@ func _viewer_front_position() -> Vector3:
   clearance.height = 2.75
   var query := PhysicsShapeQueryParameters3D.new()
   query.shape = clearance
-  query.collision_mask = 2
+  query.collision_mask = 2 | 16
   for angle in [0.0, -0.26, 0.26, -0.52, 0.52, -0.78, 0.78]:
     var direction := forward.rotated(Vector3.UP, angle)
     for gap in [1.8, 1.5, 1.2, 1.0]:
       var candidate: Vector3 = game.cart.global_position + direction * gap
       query.transform = Transform3D(Basis.IDENTITY, candidate + Vector3.UP * 1.4)
       if get_world_3d().direct_space_state.intersect_shape(query, 1).is_empty():
-        var ray := PhysicsRayQueryParameters3D.create(game.cart.global_position + Vector3.UP * 1.4, candidate + Vector3.UP * 1.4, 2)
+        var ray := PhysicsRayQueryParameters3D.create(game.cart.global_position + Vector3.UP * 1.4, candidate + Vector3.UP * 1.4, 2 | 16)
         if get_world_3d().direct_space_state.intersect_ray(ray).is_empty():
           return candidate
   # A final short stand-off remains inside the cart's current open corridor.
@@ -310,7 +359,7 @@ func _show_options() -> void:
   trial_root.name = "MemoryTrial"
   add_child(trial_root)
   var camera: Camera3D = game.get_view_camera()
-  var forward := body.global_position - camera.global_position
+  var forward := -camera.global_basis.z
   forward.y = 0
   forward = forward.normalized()
   trial_root.global_position = camera.global_position + forward * 1.15 - Vector3.UP * 0.25
@@ -500,6 +549,36 @@ func _make_fade() -> void:
 func _fade_to(opacity: float) -> void:
   fade.color.a = opacity
   vr_fade.material_override.albedo_color.a = opacity
+
+func set_safety_occlusion(opacity: float) -> void:
+  if state not in ["attacking", "defeat"]:
+    _fade_to(opacity)
+
+func _motion_near_player(from: Vector3, to: Vector3, radius: float) -> bool:
+  var a := Vector2(from.x, from.z)
+  var b := Vector2(to.x, to.z)
+  var cart_position: Vector3 = game.cart.global_position
+  var player := Vector2(cart_position.x, cart_position.z)
+  if Geometry2D.get_closest_point_to_segment(player, a, b).distance_to(player) < radius:
+    return true
+  # The tracked headset may be leaned away from the rail centre. This is
+  # an exclusion trigger only: it never pushes or repositions the HMD.
+  var head: Vector3 = game.get_view_camera().global_position
+  var head_xz := Vector2(head.x, head.z)
+  return Geometry2D.get_closest_point_to_segment(head_xz, a, b).distance_to(head_xz) < minf(radius, 1.1)
+
+func _capture_radius() -> float:
+  if not game.moving or game.travel_points.size() < 2:
+    return capture_distance
+  var direction: Vector3 = game.travel_points[game.travel_segment + 1] - game.travel_points[game.travel_segment]
+  var toward: Vector3 = body.global_position - game.cart.global_position
+  direction.y = 0
+  toward.y = 0
+  if direction.normalized().dot(toward.normalized()) > 0.25:
+    # A player returning toward the golem needs braking room as well as
+    # the exclusion radius; a fixed 3.5 m catch alone is too late at cruise.
+    return maxf(capture_distance, game.speed * game.speed / (2.0 * game.ACCELERATION) + 2.2)
+  return capture_distance
 
 func _restore_lights() -> void:
   for i in range(lights.size()):

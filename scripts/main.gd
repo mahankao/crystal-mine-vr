@@ -20,6 +20,7 @@ var travel_length := 1.0
 var travel_distance := 0.0
 var travel_segment := 0
 var speed := 0.0
+var requested_speed := SPEED
 var total_distance := 0.0
 var elapsed := 0.0
 var crystals := 0
@@ -44,6 +45,10 @@ var guardian: Node3D
 var xr_rig: XROrigin3D
 var xr_active := false
 var xr_hud: Label3D
+var inventory: RichTextLabel
+var hud_panel: PanelContainer
+var support_bodies: Array[StaticBody3D] = []
+var safety_opacity := 0.0
 
 func _ready() -> void:
   layout = Layout.build()
@@ -64,6 +69,7 @@ func _ready() -> void:
   builder.load_library()
   if not has_node("ModularMine"):
     add_child(builder.build(layout))
+  support_bodies = Builder.ensure_support_collisions($ModularMine)
   mat_wood = builder.meshes["Wood"].surface_get_material(0).duplicate()
   mat_wood.albedo_color = Color("7b6b58")
   _make_cart()
@@ -87,20 +93,48 @@ func _process(delta: float) -> void:
   if not finished:
     elapsed += delta
   if moving and not guardian.freezes_cart():
+    if speed > 0.01:
+      var look_distance := minf(travel_length, travel_distance + speed * speed / (2.0 * ACCELERATION) + 0.25)
+      var look_segment := travel_segment
+      while look_segment < travel_points.size() - 2 and travel_distances[look_segment + 1] < look_distance:
+        look_segment += 1
+      var look_fraction := clampf((look_distance - travel_distances[look_segment]) / (travel_distances[look_segment + 1] - travel_distances[look_segment]), 0, 1)
+      var look_position := travel_points[look_segment].lerp(travel_points[look_segment + 1], look_fraction)
+      var look_direction := travel_points[look_segment + 1] - travel_points[look_segment]
+      var look_pose := global_transform * Transform3D(Basis(Vector3.UP, atan2(-look_direction.x, -look_direction.z)), look_position)
+      if _support_sweep(cart.global_transform, look_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25):
+        requested_speed = 0.0
+        _set_status("Впереди крепь: плавное торможение перед препятствием.")
     var braking_speed := sqrt(maxf(0.0, 2.0 * ACCELERATION * (travel_length - travel_distance)))
     if guardian.state == "braking":
       braking_speed = 0.0
-    speed = move_toward(speed, minf(SPEED, braking_speed), ACCELERATION * delta)
+    speed = move_toward(speed, minf(requested_speed, braking_speed), ACCELERATION * delta)
     var step := minf(speed * delta, travel_length - travel_distance)
-    travel_distance += step
-    total_distance += step
-    while travel_segment < travel_points.size() - 2 and travel_distances[travel_segment + 1] < travel_distance:
-      travel_segment += 1
-    var segment_length := travel_distances[travel_segment + 1] - travel_distances[travel_segment]
-    var fraction := clampf((travel_distance - travel_distances[travel_segment]) / segment_length, 0, 1)
-    cart.position = travel_points[travel_segment].lerp(travel_points[travel_segment + 1], fraction)
-    var ahead := (travel_points[travel_segment + 1] - travel_points[travel_segment]).normalized()
-    cart.rotation.y = lerp_angle(cart.rotation.y, atan2(-ahead.x, -ahead.z), minf(1.0, delta * 3.0))
+    var next_distance := travel_distance + step
+    var next_segment := travel_segment
+    while next_segment < travel_points.size() - 2 and travel_distances[next_segment + 1] < next_distance:
+      next_segment += 1
+    var segment_length := travel_distances[next_segment + 1] - travel_distances[next_segment]
+    var fraction := clampf((next_distance - travel_distances[next_segment]) / segment_length, 0, 1)
+    var next_position := travel_points[next_segment].lerp(travel_points[next_segment + 1], fraction)
+    var ahead := (travel_points[next_segment + 1] - travel_points[next_segment]).normalized()
+    var next_yaw := lerp_angle(cart.rotation.y, atan2(-ahead.x, -ahead.z), minf(1.0, delta * 3.0))
+    var next_pose := global_transform * Transform3D(Basis(Vector3.UP, next_yaw), next_position)
+    var view := get_view_camera()
+    var next_head := next_pose * cart.global_transform.affine_inverse() * view.global_transform
+    if xr_active and xr_rig.comfort_keep_world_heading:
+      next_head = view.global_transform
+      next_head.origin += next_pose.origin - cart.global_position
+    if _support_sweep(cart.global_transform, next_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25) or _support_sweep(view.global_transform, next_head, Vector3.ONE * 0.2):
+      speed = 0.0
+      requested_speed = 0.0
+      _set_status("Крепь перекрывает проезд. Вагонетка остановлена; отведите голову от балки перед продолжением.")
+    else:
+      travel_distance = next_distance
+      total_distance += step
+      travel_segment = next_segment
+      cart.position = next_position
+      cart.rotation.y = next_yaw
     if travel_length - travel_distance < 0.015:
       moving = false
       speed = 0.0
@@ -108,12 +142,24 @@ func _process(delta: float) -> void:
       current_node = target_node
       _arrive()
   marker.visible = not moving and not finished and not guardian.blocks_controls()
+  var head := get_view_camera().global_transform
+  safety_opacity = move_toward(safety_opacity, 1.0 if _support_sweep(head, head, Vector3.ONE * 0.16) else 0.0, delta * 3.0)
+  guardian.set_safety_occlusion(safety_opacity)
   _update_ui()
 
 func _unhandled_key_input(event: InputEvent) -> void:
   if not event is InputEventKey or not event.pressed or event.echo:
     return
   if guardian.handle_key(event):
+    return
+  if event.is_action_pressed("cart_accelerate"):
+    _adjust_speed(1)
+    return
+  if event.is_action_pressed("cart_decelerate"):
+    _adjust_speed(-1)
+    return
+  if event.is_action_pressed("cart_brake"):
+    _adjust_speed(-4)
     return
   match event.keycode:
     KEY_A, KEY_LEFT:
@@ -124,9 +170,6 @@ func _unhandled_key_input(event: InputEvent) -> void:
       if not moving and not finished:
         selected_index = posmod(selected_index + 1, _options().size())
         _update_marker()
-    KEY_W, KEY_UP:
-      if not moving and not finished:
-        _depart()
     KEY_E, KEY_SPACE:
       if not moving and not finished:
         _mine()
@@ -168,6 +211,11 @@ func _direction_name(id: int) -> String:
   return "← НАЛЕВО" if angle < 0 else "НАПРАВО →"
 
 func _depart() -> void:
+  if finished or guardian.blocks_controls():
+    return
+  if moving:
+    requested_speed = SPEED
+    return
   var choices := _options()
   if choices.is_empty():
     return
@@ -181,9 +229,47 @@ func _depart() -> void:
   travel_distance = 0.0
   travel_segment = 0
   speed = 0.0
+  requested_speed = SPEED
   moving = true
   marker.visible = false
-  _set_status("Едем до следующей развилки или забоя. Цветной свет указывает на кристаллы.")
+  _set_status("W / ↑ — быстрее, S / ↓ — медленнее, B — плавная остановка. A / X в VR — продолжить путь.")
+
+func _adjust_speed(step: int) -> void:
+  if finished or guardian.blocks_controls():
+    return
+  if not moving:
+    if step > 0:
+      _depart()
+    return
+  requested_speed = clampf(requested_speed + step * (SPEED / 4.0), 0.0, SPEED)
+
+func _support_sweep(from: Transform3D, to: Transform3D, half_size: Vector3, center := Vector3.ZERO) -> bool:
+  var start := from * center
+  var end := to * center
+  for body in support_bodies:
+    if not is_instance_valid(body):
+      continue
+    var shape: CollisionShape3D = body.get_child(0)
+    var radius: float = body.get_meta("sweep_radius", 0.0)
+    if radius == 0.0:
+      radius = (shape.shape.size * shape.global_basis.get_scale()).length() * 0.5
+      body.set_meta("sweep_radius", radius)
+    var reach := radius + half_size.length() + start.distance_to(end) + 0.02
+    if shape.global_position.distance_squared_to(start) > reach * reach:
+      continue
+    var inverse := shape.global_transform.affine_inverse()
+    var from_basis := inverse.basis * from.basis
+    var to_basis := inverse.basis * to.basis
+    var extent_a := from_basis.x.abs() * half_size.x + from_basis.y.abs() * half_size.y + from_basis.z.abs() * half_size.z
+    var extent_b := to_basis.x.abs() * half_size.x + to_basis.y.abs() * half_size.y + to_basis.z.abs() * half_size.z
+    var extent := extent_a.max(extent_b) + Vector3.ONE * 0.01
+    var size: Vector3 = shape.shape.size
+    var bounds := AABB(-size * 0.5 - extent, size + extent * 2.0)
+    var a: Vector3 = inverse * start
+    var b: Vector3 = inverse * end
+    if bounds.has_point(a) or bounds.has_point(b) or bounds.intersects_segment(a, b) != null:
+      return true
+  return false
 
 func _arrive() -> void:
   cart.position = layout.points[current_node]
@@ -287,6 +373,7 @@ func _make_ore() -> void:
       deposit.add_child(crystal)
       _crystal_mesh(crystal, Vector3.ZERO, 0.42, 1.35, color)
     var light := OmniLight3D.new()
+    light.name = "OreLight_%d" % id
     light.position = deposit.position + Vector3.UP * 1.4 - into_wall
     light.light_color = color
     light.light_energy = 2.2
@@ -298,8 +385,9 @@ func _make_ui() -> void:
   layer.name = "DesktopHUD"
   add_child(layer)
   var panel := PanelContainer.new()
+  hud_panel = panel
   panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-  panel.offset_top = -148
+  panel.offset_top = -178
   panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
   var style := StyleBoxFlat.new()
   style.bg_color = Color(0.025, 0.035, 0.045, 0.9)
@@ -317,6 +405,13 @@ func _make_ui() -> void:
   hud.add_theme_color_override("font_color", Color("e9c896"))
   hud.add_theme_font_size_override("font_size", 20)
   stack.add_child(hud)
+  inventory = RichTextLabel.new()
+  inventory.bbcode_enabled = true
+  inventory.fit_content = true
+  inventory.scroll_active = false
+  inventory.add_theme_font_size_override("normal_font_size", 13)
+  inventory.mouse_filter = Control.MOUSE_FILTER_IGNORE
+  stack.add_child(inventory)
   info = Label.new()
   info.add_theme_font_size_override("font_size", 16)
   info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -327,17 +422,18 @@ func _make_ui() -> void:
   status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
   stack.add_child(status)
   var legend := Label.new()
-  legend.text = "W — ехать   A / D — путь   E / Пробел — кирка   ПКМ — осмотреться   F — взгляд вперёд   R — заново"
+  legend.text = "W / ↑ — быстрее   S / ↓ — медленнее   B — стоп   A / D — путь   E — кирка   ПКМ — взгляд   R — заново"
   legend.add_theme_font_size_override("font_size", 14)
   legend.add_theme_color_override("font_color", Color("829397"))
   stack.add_child(legend)
 
 func _update_ui() -> void:
   hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
+  inventory.text = _inventory_text(true)
   if guardian.blocks_controls():
     info.text = "Хранитель шахты · %s" % {"braking": "плавная остановка", "approaching": "приближается", "trial": "испытание памяти — %.0f с" % ceilf(guardian.memory.time_remaining), "reward": "защитная руна", "banishing": "испытание пройдено", "attacking": "неверный ответ", "defeat": "поражение"}.get(guardian.state, "")
   elif moving:
-    info.text = "В пути · ещё %.0f м · %.1f м/с" % [travel_length - travel_distance, speed]
+    info.text = "%s · ещё %.0f м · %.1f / %.1f м/с" % ["Остановка на рельсах" if speed < 0.01 and requested_speed == 0 else "В пути", travel_length - travel_distance, speed, requested_speed]
   elif finished:
     info.text = "Поверхность · исследовано %d из %d остановок" % [visited.size(), layout.points.size()]
   else:
@@ -351,7 +447,26 @@ func _update_ui() -> void:
     info.text = "%s   |   %s" % [layout.names[current_node], "     ".join(labels)]
   if xr_active:
     xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
-    xr_hud.text = "%d / %d кристаллов\n%s\n%s" % [crystals, CRYSTAL_GOAL, info.text, status.text]
+    xr_hud.text = "%d / %d кристаллов\n%s\n%s\n%s" % [crystals, CRYSTAL_GOAL, _inventory_text(false), info.text, status.text]
+  hud_panel.offset_top = -maxf(178.0, hud_panel.get_child(0).get_combined_minimum_size().y + 20.0)
+
+func _collected_counts() -> Dictionary:
+  var counts := {}
+  for crystal in guardian.memory.history:
+    counts[crystal.name] = counts.get(crystal.name, 0) + 1
+  return counts
+
+func _inventory_text(colored: bool) -> String:
+  var counts := _collected_counts()
+  var labels := PackedStringArray()
+  for id in layout.ore:
+    var ore: Array = layout.ore[id]
+    var name_value: String = ore[0]
+    if not counts.has(name_value):
+      continue
+    var text := "%s ×%d" % [name_value, counts[name_value]]
+    labels.append("[color=#%s]● %s[/color]" % [ore[2].to_html(false), text] if colored else text)
+  return " · ".join(labels) if not labels.is_empty() else "Типы кристаллов появятся после добычи"
 
 func get_view_camera() -> Camera3D:
   return xr_rig.get_view_camera() if xr_active else camera
@@ -363,6 +478,7 @@ func _make_xr_rig() -> void:
   xr_active = xr_rig.try_initialize()
   xr_rig.depart_requested.connect(_xr_depart)
   xr_rig.route_step_requested.connect(_xr_route_step)
+  xr_rig.speed_adjust_requested.connect(_adjust_speed)
   xr_rig.mine_requested.connect(_xr_mine)
   xr_rig.choice_requested.connect(func(index: int): guardian.submit_answer(index))
   if xr_active:
@@ -374,13 +490,13 @@ func _make_xr_rig() -> void:
     xr_hud.font_size = 26
     xr_hud.width = 850
     xr_hud.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    xr_hud.position = Vector3(0, -0.33, -0.85)
+    xr_hud.position = Vector3(0, -0.39, -0.95)
     get_view_camera().add_child(xr_hud)
 
 func _xr_depart() -> void:
   if guardian.state == "defeat":
     get_tree().reload_current_scene()
-  elif not moving and not finished and not guardian.blocks_controls():
+  elif not finished and not guardian.blocks_controls():
     _depart()
 
 func _xr_route_step(step: int) -> void:
@@ -465,14 +581,14 @@ func _crystal_mesh(parent: Node3D, at: Vector3, radius: float, height: float, co
     var vb := middle + Vector3(cos(b) * radius, 0, sin(b) * radius)
     for tri in [[bottom, vb, va], [va, vb, top]]:
       for v in tri:
-        surface.set_color(color.lightened(0.14) if j % 3 == 0 else color.darkened(0.12) if j % 3 == 1 else color)
+        surface.set_color(Color.WHITE if j % 3 == 0 else Color("dddddd") if j % 3 == 1 else Color("eeeeee"))
         surface.add_vertex(v)
   surface.generate_normals()
   var mesh_instance := MeshInstance3D.new()
   mesh_instance.mesh = surface.commit()
   var material := _mat(color, 0.05, true)
   material.vertex_color_use_as_albedo = true
-  material.emission_energy_multiplier = 0.85
+  material.emission_energy_multiplier = 0.25
   material.cull_mode = BaseMaterial3D.CULL_DISABLED
   mesh_instance.material_override = material
   parent.add_child(mesh_instance)

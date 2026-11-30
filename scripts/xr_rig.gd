@@ -3,6 +3,7 @@ extends XROrigin3D
 
 signal depart_requested
 signal route_step_requested(step: int)
+signal speed_adjust_requested(step: int)
 signal mine_requested
 signal choice_requested(index: int)
 signal select_requested(ray_origin: Vector3, ray_direction: Vector3)
@@ -76,17 +77,21 @@ func _process(_delta: float) -> void:
 			continue
 		var key := "left" if hand == left_hand else "right"
 		var stick: Vector2 = hand.get_vector2("primary")
-		if stick.length() < 0.25:
-			_sticks_armed[key] = true
-		elif _sticks_armed[key]:
-			if absf(stick.x) > stick_threshold:
-				_sticks_armed[key] = false
-				route_step_requested.emit(1 if stick.x > 0.0 else -1)
-			elif stick.y > stick_threshold:
-				_sticks_armed[key] = false
-				depart_requested.emit()
+		_handle_stick(key, stick)
 	if is_instance_valid(_held) and is_instance_valid(_holding_hand):
 		_held.global_position = _holding_hand.global_position - _holding_hand.global_basis.z * 0.18
+
+func _handle_stick(key: String, stick: Vector2) -> void:
+	if stick.length() < 0.25:
+		_sticks_armed[key] = true
+	elif _sticks_armed[key]:
+		# Keep route choice priority for diagonals and require centering per step.
+		if absf(stick.x) > stick_threshold:
+			_sticks_armed[key] = false
+			route_step_requested.emit(1 if stick.x > 0.0 else -1)
+		elif absf(stick.y) > stick_threshold:
+			_sticks_armed[key] = false
+			speed_adjust_requested.emit(1 if stick.y > 0.0 else -1)
 
 func _physics_process(_delta: float) -> void:
 	# Controller signals can arrive outside the physics tick. Defer space queries.

@@ -1,5 +1,5 @@
 extends SceneTree
-## Run: godot --headless --path . --script tests/test_xr_rig.gd
+## Run: godot --headless --xr-mode off --path . --script tests/test_xr_rig.gd
 
 var failures := 0
 var choices: Array[int] = []
@@ -23,6 +23,10 @@ func run() -> void:
 	check(not rig.try_initialize(), "Headless stays in desktop mode")
 	check(not root.use_xr, "Headless viewport is not XR")
 	check(rig.get_view_camera() is XRCamera3D, "Tracked view camera is exposed")
+	check(rig.has_signal("speed_adjust_requested"), "Speed adjustment signal is available")
+	check(rig.has_method("_handle_stick"), "Controller stick handling is available")
+	if rig.has_signal("speed_adjust_requested") and rig.has_method("_handle_stick"):
+		_test_stick_controls(rig)
 	var target := Node3D.new()
 	target.set_meta("guardian_choice", 3)
 	world.add_child(target)
@@ -62,3 +66,40 @@ func run() -> void:
 	await process_frame
 	print("XR_RIG_TESTS: ", "PASS" if failures == 0 else "FAIL", " (", failures, " failures)")
 	quit(0 if failures == 0 else 1)
+
+func _test_stick_controls(rig) -> void:
+	var speed_steps: Array[int] = []
+	var route_steps: Array[int] = []
+	var buttons: Array[String] = []
+	rig.speed_adjust_requested.connect(func(step: int): speed_steps.append(step))
+	rig.route_step_requested.connect(func(step: int): route_steps.append(step))
+	rig.depart_requested.connect(func(): buttons.append("depart"))
+	rig.mine_requested.connect(func(): buttons.append("mine"))
+	rig._handle_stick("left", Vector2(0.1, 0.1))
+	rig._handle_stick("left", Vector2(0, 0.5))
+	check(speed_steps.is_empty(), "Stick drift and partial tilt do not change speed")
+	rig._handle_stick("left", Vector2(0, 0.9))
+	for tick in range(10):
+		rig._handle_stick("left", Vector2(0, 0.9))
+	check(speed_steps == [1], "Forward stick requests one acceleration step while held")
+	rig._handle_stick("left", Vector2(0, -0.9))
+	check(speed_steps == [1], "Direction reversal needs centering before another speed step")
+	rig._handle_stick("left", Vector2.ZERO)
+	rig._handle_stick("left", Vector2(0, -0.9))
+	for tick in range(10):
+		rig._handle_stick("left", Vector2(0, -0.9))
+	check(speed_steps == [1, -1], "Backward stick requests one braking step while held")
+	rig._handle_stick("right", Vector2(0, -0.9))
+	check(speed_steps == [1, -1, -1], "Each controller has independent centering state")
+	rig._handle_stick("left", Vector2.ZERO)
+	rig._handle_stick("left", Vector2(0.9, 0.9))
+	rig._handle_stick("left", Vector2(0.9, 0.9))
+	rig._handle_stick("right", Vector2.ZERO)
+	rig._handle_stick("right", Vector2(-0.9, 0))
+	check(route_steps == [1, -1], "Horizontal route selection remains debounced with priority on diagonals")
+	check(speed_steps == [1, -1, -1] and buttons.is_empty(), "Route tilt does not change speed; speed tilt does not also depart")
+	rig.active = true
+	rig._on_button_pressed("ax_button", rig.left_hand)
+	rig._on_button_pressed("by_button", rig.right_hand)
+	rig.active = false
+	check(buttons == ["depart", "mine"], "A/X still departs or resumes and B/Y still mines")

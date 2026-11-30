@@ -14,6 +14,90 @@ func run() -> void:
   var game: Node3D = load("res://main.tscn").instantiate()
   root.add_child(game)
   game.set_process(false)
+  if not game.has_method("_adjust_speed"):
+    check(false, "Cart needs controllable speed and pause/resume on the current route")
+    game.queue_free()
+    await process_frame
+    quit(1)
+    return
+  var speed_key := InputEventKey.new()
+  speed_key.pressed = true
+  speed_key.keycode = KEY_W
+  game._unhandled_key_input(speed_key)
+  check(game.moving, "Input Map W starts the existing route")
+  speed_key.keycode = KEY_B
+  game._unhandled_key_input(speed_key)
+  check(game.requested_speed == 0.0, "Input Map B requests full smooth brake")
+  speed_key.keycode = KEY_UP
+  game._unhandled_key_input(speed_key)
+  check(is_equal_approx(game.requested_speed, 0.7), "Up arrow raises speed from a stop")
+  speed_key.keycode = KEY_DOWN
+  game._unhandled_key_input(speed_key)
+  check(game.requested_speed == 0.0, "Down arrow lowers speed")
+  game.xr_rig.speed_adjust_requested.emit(1)
+  check(is_equal_approx(game.requested_speed, 0.7), "Touch signal reaches the same cart throttle")
+  game._depart()
+  for i in range(30):
+    game._process(0.1)
+  game._adjust_speed(-4)
+  for i in range(30):
+    game._process(0.1)
+  var stopped_at: float = game.travel_distance
+  var trip_target: int = game.target_node
+  check(game.moving and game.speed == 0.0 and stopped_at > 0 and stopped_at < game.travel_length, "Brake stops between stations without losing trip")
+  game._process(1.0)
+  check(is_equal_approx(game.travel_distance, stopped_at), "Paused cart stays still")
+  game._adjust_speed(1)
+  for i in range(10):
+    game._process(0.1)
+  check(game.travel_distance > stopped_at and game.target_node == trip_target, "Throttle resumes same route")
+  stopped_at = game.travel_distance
+  game._depart()
+  check(game.travel_distance == stopped_at and game.target_node == trip_target, "A/X style resume does not restart trip")
+  var resume_steps := 0
+  while game.moving and resume_steps < 5000:
+    game._process(0.1)
+    resume_steps += 1
+  check(not game.moving, "Resumed route reaches its original destination")
+  game.current_node = game.layout.entrance
+  game._arrive()
+  var obstruction := StaticBody3D.new()
+  obstruction.collision_layer = 16
+  obstruction.collision_mask = 0
+  game.add_child(obstruction)
+  obstruction.position = game.cart.position + Vector3(0, 1.25, -6)
+  var obstruction_shape := CollisionShape3D.new()
+  var box := BoxShape3D.new()
+  box.size = Vector3(3, 3, 0.4)
+  obstruction_shape.shape = box
+  obstruction.add_child(obstruction_shape)
+  game.support_bodies.append(obstruction)
+  game._depart()
+  for i in range(100):
+    game._process(0.1)
+  check(game.moving and game.speed == 0.0 and game.travel_distance < 5.0, "Programmatic cart stops before a real support box")
+  var camera_pose: Transform3D = game.camera.transform
+  game.camera.global_position = obstruction.global_position
+  var tracked_pose: Vector3 = game.camera.global_position
+  game._process(0.2)
+  check(game.safety_opacity > 0 and game.camera.global_position.is_equal_approx(tracked_pose), "Head crossing a beam fades safely without moving camera")
+  game.camera.transform = camera_pose
+  obstruction.free()
+  game._depart()
+  resume_steps = 0
+  while game.moving and resume_steps < 5000:
+    game._process(0.1)
+    resume_steps += 1
+  check(not game.moving, "Removing obstruction permits continuation of the same trip")
+  for id in game.layout.ore:
+    var mesh: MeshInstance3D = game.ore_nodes[id].get_child(0).get_child(0)
+    var material: StandardMaterial3D = mesh.material_override
+    var expected_color: Color = game.layout.ore[id][2]
+    check(material.albedo_color.is_equal_approx(expected_color) and material.emission.is_equal_approx(expected_color), "Crystal material and emission use canonical layout color")
+    var ore_light: OmniLight3D = game.get_node("OreLight_%d" % id)
+    check(ore_light.light_color.is_equal_approx(expected_color), "Deposit lighting uses canonical layout color")
+    for vertex_color in mesh.mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]:
+      check(is_equal_approx(vertex_color.r, vertex_color.g) and is_equal_approx(vertex_color.g, vertex_color.b), "Facets must not multiply palette hue twice")
   if not game.get("layout") is Dictionary:
     check(false, "Game must use new modular layout and separate exit")
     game.queue_free()
@@ -41,8 +125,10 @@ func run() -> void:
   check(tutorial.get_child_count() == 1, "One tutorial crystal is visible")
   game._mine()
   check(game.crystals == 1 and not tutorial.get_child(0).visible, "First hit collects tutorial crystal")
+  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "HUD counts actual collected type")
   game._mine()
   check(game.crystals == 1, "Tutorial cannot be collected twice")
+  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "Repeated mining cannot inflate type count")
   var pick_model: Node3D = game.pickaxe.get_node_or_null("CreativeTrioPickaxe")
   check(pick_model != null and pick_model.scene_file_path.ends_with("pickaxe.glb"), "Equipped pickaxe uses the downloaded model")
   var deposit_id: int = -1

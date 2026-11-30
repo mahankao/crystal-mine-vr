@@ -28,6 +28,14 @@ func run() -> void:
   var game := make_game()
   var guardian: Node3D = game.guardian
   guardian.initial_distance = 65.0
+  await physics_frame
+  await physics_frame
+  var timber: StaticBody3D = game.support_bodies[60]
+  var probe_origin := timber.global_position + Vector3(3, 0, 0)
+  probe_origin.y = game.cart.global_position.y
+  var hit := KinematicCollision3D.new()
+  var touches_timber: bool = guardian.body.test_move(Transform3D(Basis.IDENTITY, probe_origin), Vector3(-6, 0, 0), hit)
+  check(touches_timber and hit.get_collider().collision_layer & 16, "Actual golem capsule is physically blocked by timber")
   check(guardian.state == "sleeping" and not guardian.body.visible, "Golem starts hidden")
   var ids: Array = game.layout.ore.keys()
   for i in range(6):
@@ -51,13 +59,26 @@ func run() -> void:
     var position: Vector3 = guardian.body.global_position
     check(position.distance_to(previous) < 0.8, "Pursuer moves continuously without teleporting")
     check(position.y > -0.8, "Golem remains supported by the mine floor")
+    var relative: Vector3 = position - game.cart.global_position
+    check(Vector2(relative.x, relative.z).length() >= 1.70, "Golem never crosses the seated player's exclusion volume")
     previous = position
     ticks += 1
   check(initial.distance_to(guardian.body.global_position) > 3.0, "Golem physically follows routes")
   check(guardian.state == "trial", "Chase, capture, braking and approach reach the trial")
   var front: Vector3 = -game.cart.global_basis.z
-  check((guardian.body.global_position - game.cart.global_position).dot(front) > 1.0, "Caught guardian walks into position in front of the player")
+  var safely_nearby: Vector3 = guardian.body.global_position - game.cart.global_position
+  check((safely_nearby.dot(front) > 1.0) or (Vector2(safely_nearby.x, safely_nearby.z).length() >= 1.70 and guardian.approach_attempt == 1), "Golem reaches front or conducts trial from safe side when both passages are blocked")
+  check((guardian.trial_root.global_position - game.camera.global_position).dot(-game.camera.global_basis.z) > 0.8, "Trial remains in view even if safe passage to the front is unavailable")
+  check(guardian.body.collision_mask & 16 and guardian.body.collision_mask & 32, "Golem sees support and player exclusion layers")
   check(guardian.choices.size() == 5, "Trial has five physical choices")
+  for i in range(guardian.choices.size()):
+    var option: Dictionary = guardian.memory.options()[i]
+    var expected_color: Color = game.layout.ore[option.id][2]
+    var material: StandardMaterial3D = guardian.choices[i].get_child(0).material_override
+    check(option.name == game.layout.ore[option.id][0] and option.color.is_equal_approx(expected_color), "Question type/name/color come from the same layout entry")
+    check(material.albedo_color.is_equal_approx(expected_color) and material.emission.is_equal_approx(expected_color), "Trial crystal renders the same color as the mined crystal")
+  for collected in guardian.memory.history:
+    check(collected.color.is_equal_approx(game.layout.ore[collected.id][2]), "Actual mining history retains source color")
   check(guardian.golem.animation_player.current_animation == "Idle", "Trial uses actual Idle clip")
   var before_crystals: int = game.crystals
   if guardian.state == "trial":
@@ -130,6 +151,30 @@ func run() -> void:
     guardian._physics_process(STEP)
   var new_gap: float = guardian.Navigator.length(guardian.navigator.find_path(guardian.body.global_position, game.cart.position))
   check(new_gap > old_gap + 0.5 and guardian.state == "chasing", "Cruising cart can increase its lead and escape capture")
+  game.queue_free()
+  await process_frame
+  game = make_game()
+  game.crystals = 9
+  # Meeting head-on must reserve the cart's full smooth braking distance.
+  guardian = game.guardian
+  game.crystals = 0
+  game._depart()
+  game.speed = game.SPEED
+  seed_memory(game)
+  guardian._install_cave_collision()
+  guardian.body.global_position = game.cart.global_position + Vector3.FORWARD * 8.0
+  guardian.body.show()
+  guardian._set_state("chasing")
+  guardian._repath(game.cart.global_position)
+  for i in range(40):
+    await physics_frame
+    game._process(STEP)
+    guardian._physics_process(STEP)
+    var separation: Vector3 = guardian.body.global_position - game.cart.global_position
+    check(Vector2(separation.x, separation.z).length() >= 1.70, "Head-on capture brakes before cart and golem overlap")
+    if guardian.state == "trial":
+      break
+  check(guardian.blocks_controls(), "Head-on meeting enters existing capture/trial flow")
   game.queue_free()
   await process_frame
   game = make_game()

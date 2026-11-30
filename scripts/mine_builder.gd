@@ -7,6 +7,7 @@ const EAST := Vector2i(1, 0)
 const SOUTH := Vector2i(0, 1)
 const WEST := Vector2i(-1, 0)
 const NORTH := Vector2i(0, -1)
+const SUPPORT_COLLISION_LAYER := 16
 
 var meshes := {}
 var root: Node3D
@@ -106,7 +107,67 @@ func build(layout: Dictionary) -> Node3D:
     _rubble(p, closed, id)
   _exit_landmark(layout)
   _flush_batches()
+  ensure_support_collisions(root)
   return root
+
+## Repair both generated scenery and the existing editable baked scene without
+## rebuilding it. Baked support meshes have generic node names, so identify the
+## original single-surface Wood/Bark geometry rather than matching node names.
+## Shapes stay under each mesh, preserving its actual AABB and inherited edits.
+static func ensure_support_collisions(mine: Node3D) -> Array[StaticBody3D]:
+  var library: Node3D = load(MODULES).instantiate()
+  var support_meshes: Array[Mesh] = []
+  for node in library.find_children("*", "MeshInstance3D", true, false):
+    if String(node.name) in ["Wood", "Bark"]:
+      support_meshes.append(node.mesh)
+  var result: Array[StaticBody3D] = []
+  for node in mine.find_children("*", "MeshInstance3D", true, false):
+    var instance: MeshInstance3D = node
+    if not _is_support_mesh(instance.mesh, support_meshes):
+      continue
+    var body: StaticBody3D = instance.get_node_or_null("SupportCollision")
+    if body == null:
+      body = StaticBody3D.new()
+      body.name = "SupportCollision"
+      instance.add_child(body)
+    body.transform = Transform3D.IDENTITY
+    body.collision_layer = SUPPORT_COLLISION_LAYER
+    body.collision_mask = 0
+    var collider: CollisionShape3D = body.get_node_or_null("CollisionShape3D")
+    if collider == null:
+      collider = CollisionShape3D.new()
+      collider.name = "CollisionShape3D"
+      body.add_child(collider)
+    var bounds := instance.mesh.get_aabb()
+    var shape := BoxShape3D.new()
+    shape.size = bounds.size
+    collider.shape = shape
+    collider.transform = Transform3D(Basis.IDENTITY, bounds.get_center())
+    body.owner = mine
+    collider.owner = mine
+    result.append(body)
+  library.free()
+  return result
+
+static func _is_support_mesh(mesh: Mesh, references: Array[Mesh]) -> bool:
+  if mesh == null or mesh.get_surface_count() != 1:
+    return false
+  var material := mesh.surface_get_material(0)
+  if material == null:
+    return false
+  for reference in references:
+    if mesh == reference:
+      return true
+    var source_material := reference.surface_get_material(0)
+    if source_material == null or material.resource_name != source_material.resource_name:
+      continue
+    if not mesh.get_aabb().is_equal_approx(reference.get_aabb()):
+      continue
+    # Cave modules can use the same wood material among their surfaces. The
+    # single-surface topology and bounds distinguish the original support parts.
+    if mesh.surface_get_array_len(0) == reference.surface_get_array_len(0) and mesh.surface_get_array_index_len(0) == reference.surface_get_array_index_len(0):
+      return true
+  return false
 
 func _zone_color(cell: Vector2i) -> Color:
   if cell.y > -11:
