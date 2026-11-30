@@ -4,7 +4,6 @@ extends Node3D
 signal state_changed(state: String)
 
 @export_range(0.5, 5.0, 0.05) var chase_speed := 2.4
-@export_range(6.0, 50.0, 1.0) var initial_distance := 18.0
 @export_range(2.5, 6.0, 0.1) var capture_distance := 3.5
 @export_range(0.2, 2.0, 0.1) var repath_interval := 0.6
 @export var encounter_enabled := true
@@ -17,17 +16,32 @@ const GolemScene = preload("res://scenes/StoneGolem.tscn")
 var game: Node3D
 var navigator = Navigator.new()
 var memory = Memory.new()
-var state := "sleeping"
+const NOTICE_RANGE := 18.0
+const CONFIRM_RANGE := 13.0
+const REFUGE_DEPTH := 6.0
+const PATROL_SPEED := 1.45
+const SEARCH_TIME := 4.0
+const RELEASE_TIME := 5.0
+
+var state := "inactive"
 var state_elapsed := 0.0
-var has_rune := false
+var last_chance := false
+var release_remaining := 0.0
+var search_after_release := false
+var patrol_neighbors := {}
+var patrol_goal := -1
+var patrol_previous := -1
+var patrol_recovering := false
+var last_seen := Vector3.ZERO
+var player_visible := false
+var path_finished := true
+var resume_speed := 0.0
 var body: CharacterBody3D
 var golem: Node3D
 var offering: Marker3D
-var tension: AudioStreamPlayer
-var trail := PackedVector3Array()
+var tension: AudioStreamPlayer3D
 var chase_path := PackedVector3Array()
 var path_index := 0
-var path_distance := INF
 var repath_clock := 0.0
 var blocked_clock := 0.0
 var approach_target := Vector3.ZERO
@@ -40,7 +54,6 @@ var selected_choice := 0
 var transferring := false
 var transfer_clock := 0.0
 var lights: Array[OmniLight3D] = []
-var light_energy: Array[float] = []
 var fade: ColorRect
 var defeat_label: Label
 var vr_fade: MeshInstance3D
@@ -55,7 +68,6 @@ var head_guard: AnimatableBody3D
 func configure(owner_game: Node3D) -> void:
   game = owner_game
   navigator.configure(game.layout)
-  trail.append(game.cart.position)
   body = CharacterBody3D.new()
   body.name = "GuardianBody"
   body.collision_layer = 8
@@ -103,19 +115,35 @@ func configure(owner_game: Node3D) -> void:
   offering.name = "OfferingTarget"
   offering.position = Vector3(0, 1.5, 0.7)
   body.add_child(offering)
-  tension = AudioStreamPlayer.new()
+  tension = AudioStreamPlayer3D.new()
   tension.stream = load("res://assets/audio/guardian_tension.wav")
-  tension.volume_db = -18
-  add_child(tension)
+  tension.position.y = 1.4
+  tension.unit_size = 5.0
+  tension.max_distance = 28.0
+  tension.volume_db = -40.0
+  body.add_child(tension)
   for node in game.get_node("ModularMine").find_children("*", "OmniLight3D", true, false):
     lights.append(node)
-    light_energy.append(node.light_energy)
   for node in game.get_node("ModularMine").get_children():
     if node is MeshInstance3D or node is MultiMeshInstance3D:
       var bounds: AABB = node.get_aabb()
       scenery.append({"node": node, "center": node.to_global(bounds.get_center()), "radius": bounds.size.length() * 0.5 * node.global_basis.get_scale().length(), "enabled": node.visible})
   _update_culling()
   _make_fade()
+  if encounter_enabled:
+    _install_cave_collision()
+    for id in game.neighbors:
+      if _is_terminal(id):
+        continue
+      var through: Array = game.neighbors[id].filter(func(other: int) -> bool: return not _is_terminal(other))
+      patrol_neighbors[id] = through
+    # Start beyond the first junction on the patrol network.
+    var first_junction: int = game.neighbors[game.layout.entrance][0]
+    patrol_previous = first_junction
+    patrol_goal = patrol_neighbors[first_junction][0]
+    body.global_position = _station_position(patrol_goal)
+    body.show()
+    _return_to_patrol()
 
 func _install_cave_collision() -> void:
   if has_node("CaveCollision"):
@@ -142,22 +170,78 @@ func _install_cave_collision() -> void:
 func record_crystal(id: int) -> void:
   var ore: Array = game.layout.ore[id]
   memory.record({"id": id, "name": ore[0], "color": ore[2]})
-  if encounter_enabled and state == "sleeping" and memory.history.size() == 6:
-    awaken()
 
-func awaken() -> void:
-  if state != "sleeping" or has_rune:
-    return
-  _install_cave_collision()
-  # Initial placement is hidden until awakening. All later chase motion uses
-  # move_and_slide and the same dense rail graph as the player's cart.
-  body.global_position = Navigator.behind(trail, initial_distance)
-  body.rotation.y = _yaw_to(game.cart.global_position - body.global_position)
-  body.show()
-  golem.play_roar()
-  tension.play()
-  _set_state("awakening")
-  game._set_status("Шестой кристалл пробудил Хранителя! Слышите шаги? Езжайте — вагонетка быстрее него.")
+func _is_terminal(id: int) -> bool:
+  return game.neighbors[id].size() == 1
+
+func _station_position(id: int) -> Vector3:
+  return game.to_global(game.layout.points[id])
+
+func _refuge_branch() -> int:
+  var from: int = game.current_node
+  var to: int = game.target_node if game.moving else from
+  for id in [from, to]:
+    if id == game.layout.entrance or id not in game.layout.ore or not _is_terminal(id):
+      continue
+    return id
+  return -1
+
+func _in_refuge() -> bool:
+  var branch := _refuge_branch()
+  if branch < 0:
+    return false
+  if not game.moving:
+    return game.cart.global_position.distance_to(_station_position(game.neighbors[branch][0])) >= REFUGE_DEPTH
+  var depth: float = game.travel_distance if branch == game.target_node else game.travel_length - game.travel_distance
+  return depth >= REFUGE_DEPTH
+
+func _has_line_of_sight() -> bool:
+  var eye := body.global_position + Vector3.UP * 1.45
+  var target: Vector3 = game.cart.global_position + Vector3.UP * 1.4
+  var ray := PhysicsRayQueryParameters3D.create(eye, target, 2 | 16)
+  return get_world_3d().direct_space_state.intersect_ray(ray).is_empty()
+
+func _return_to_patrol() -> void:
+  player_visible = false
+  golem.set_chasing(false)
+  golem.play_state("walk")
+  _set_state("patrol")
+  _next_patrol_route()
+
+func _next_patrol_route() -> void:
+  var nearest := -1
+  var nearest_distance := INF
+  if path_finished and not patrol_recovering and patrol_goal >= 0 and body.global_position.distance_to(_station_position(patrol_goal)) < 0.6:
+    nearest = patrol_goal
+  else:
+    for id in patrol_neighbors:
+      var distance := body.global_position.distance_squared_to(_station_position(id))
+      if distance < nearest_distance:
+        nearest = id
+        nearest_distance = distance
+  var options: Array = patrol_neighbors[nearest].duplicate()
+  if options.size() > 1:
+    options.erase(patrol_goal if patrol_recovering else patrol_previous)
+  patrol_previous = nearest
+  patrol_goal = options.pick_random()
+  patrol_recovering = false
+  _repath(_station_position(patrol_goal))
+
+func _retreat() -> void:
+  _return_to_patrol()
+  # Pick a direction away from the stopped cart. Reuse the main network
+  # and keep the model in the same place while switching navigation goals.
+  var away: Vector3 = (body.global_position - game.cart.global_position).normalized()
+  var best := -INF
+  for id in patrol_neighbors:
+    var offset := _station_position(id) - body.global_position
+    if offset.length() < 2.0:
+      continue
+    var score := offset.normalized().dot(away) * 24.0 - offset.length()
+    if score > best:
+      best = score
+      patrol_goal = id
+  _repath(_station_position(patrol_goal))
 
 func advance(delta: float) -> void:
   if game == null:
@@ -166,51 +250,24 @@ func advance(delta: float) -> void:
   if culling_clock >= 0.5:
     culling_clock = 0.0
     _update_culling()
-  if state == "sleeping":
-    if trail[-1].distance_to(game.cart.position) >= 0.35:
-      trail.append(game.cart.position)
-    return
   state_elapsed += delta
-  if state == "awakening":
-    for i in range(lights.size()):
-      # Shallow, slow dimming rather than harsh VR flashes.
-      lights[i].light_energy = light_energy[i] * (0.78 + 0.22 * sin(state_elapsed * 7.0 + i * 0.8))
-    if state_elapsed >= 2.6:
-      _restore_lights()
-      golem.set_chasing(true)
-      _set_state("chasing")
-      repath_clock = repath_interval
-  elif state == "chasing":
-    repath_clock += delta
-    if repath_clock >= repath_interval:
-      repath_clock = 0.0
-      _repath(game.cart.global_position)
-    var catch_radius := _capture_radius()
-    if path_distance <= catch_radius and body.global_position.distance_to(game.cart.global_position) <= catch_radius + 0.5:
-      capture()
-  elif state == "braking":
-    pass # Position queries and approach planning run on the physics tick.
-  elif state == "trial":
+  if tension.playing:
+    var distance := body.global_position.distance_to(game.cart.global_position)
+    var proximity := 1.0 - smoothstep(3.0, NOTICE_RANGE, distance)
+    tension.volume_db = move_toward(tension.volume_db, lerpf(-42.0, -12.0, proximity), delta * 30.0)
+  if state == "trial":
     memory.tick(delta)
     if memory.failed:
       fail("Время истекло")
       return
     if transferring:
       transfer_clock -= delta
-      if transfer_clock <= 0:
+      if transfer_clock <= 0.0:
         transferring = false
         _show_options()
     _update_trial_label()
-  elif state == "reward":
-    if state_elapsed >= 1.5:
-      _clear_choices()
-      golem.vanish(1.0)
-      _set_state("banishing")
-  elif state == "banishing":
-    if state_elapsed >= 1.1:
-      body.hide()
-      _set_state("banished")
-      game._set_status("Защитная руна получена. Хранитель больше не преследует вас. Продолжайте к выходу.")
+  elif state == "reward" and state_elapsed >= 1.0:
+    _release_player()
   elif state == "attacking":
     var opacity := clampf((state_elapsed - 0.55) / 1.2, 0.0, 1.0)
     _fade_to(opacity)
@@ -220,17 +277,23 @@ func advance(delta: float) -> void:
       vr_defeat.show()
 
 func _physics_process(delta: float) -> void:
-  if game == null or state not in ["awakening", "chasing", "braking", "approaching", "trial", "reward", "attacking"]:
+  if game == null or state in ["inactive", "escaped", "defeat"]:
     return
   player_guard.global_position = game.cart.global_position
   head_guard.global_position = game.get_view_camera().global_position
   if pending_mouse:
     pending_mouse = false
     _perform_mouse_pick(mouse_position)
+  if state in ["patrol", "suspicious", "chasing", "searching"]:
+    _update_hunt(delta)
   if state == "braking" and (not game.moving or game.speed < 0.02):
-    _prepare_approach()
+    if last_chance:
+      _defeat("Хранитель догнал вас во второй раз")
+    else:
+      _prepare_approach()
   var desired := Vector3.ZERO
-  if state in ["chasing", "approaching"] and path_index < chase_path.size():
+  var navigating := state in ["patrol", "suspicious", "chasing", "searching", "approaching"]
+  if navigating and path_index < chase_path.size():
     var next := chase_path[path_index]
     var offset := next - body.global_position
     offset.y = 0
@@ -239,16 +302,15 @@ func _physics_process(delta: float) -> void:
       next = chase_path[path_index]
       offset = next - body.global_position
       offset.y = 0
-    var movement_speed := chase_speed if state == "chasing" else 1.5
+    path_finished = path_index == chase_path.size() - 1 and offset.length() < 0.18
+    var movement_speed := chase_speed if state == "chasing" else PATROL_SPEED
     desired = offset.normalized() * minf(movement_speed, offset.length() / maxf(delta, 0.001))
     if offset.length() > 0.04:
       body.rotation.y = lerp_angle(body.rotation.y, _yaw_to(offset), minf(1.0, delta * 6.0))
   var old := body.global_position
   var blocked_by_player := false
-  if state == "chasing" and _motion_near_player(old, old + desired * delta, _capture_radius()):
-    var eye := Vector3.UP * 1.4
-    var sight := PhysicsRayQueryParameters3D.create(old + eye, game.cart.global_position + eye, 2 | 16)
-    if get_world_3d().direct_space_state.intersect_ray(sight).is_empty():
+  if state == "chasing" and player_visible and not _in_refuge() and not memory.history.is_empty():
+    if _motion_near_player(old, old + desired * delta, _capture_radius()) and _has_line_of_sight():
       capture()
       desired = Vector3.ZERO
   elif state == "approaching" and _motion_near_player(old, old + desired * delta, 1.75):
@@ -256,9 +318,18 @@ func _physics_process(delta: float) -> void:
     desired = Vector3.ZERO
   body.velocity = Vector3(desired.x, body.velocity.y - 9.8 * delta, desired.z)
   body.move_and_slide()
-  var travelled := Vector2(body.position.x - old.x, body.position.z - old.z).length()
-  path_distance = maxf(0.0, path_distance - travelled)
-  golem.set_footsteps_enabled(travelled > 0.001 and state in ["chasing", "approaching"])
+  var displacement := body.global_position - old
+  var travelled := Vector2(displacement.x, displacement.z).length()
+  golem.set_footsteps_enabled(travelled > 0.001 and navigating)
+  if state == "patrol":
+    if desired.length() > 0.1 and travelled < 0.002:
+      blocked_clock += delta
+      if blocked_clock > 1.0:
+        patrol_recovering = true
+        _next_patrol_route()
+        blocked_clock = 0.0
+    else:
+      blocked_clock = 0.0
   if state in ["trial", "reward", "attacking"]:
     var toward_player: Vector3 = game.get_view_camera().global_position - body.global_position
     body.rotation.y = lerp_angle(body.rotation.y, _yaw_to(toward_player), minf(1.0, delta * 4.0))
@@ -282,8 +353,65 @@ func _physics_process(delta: float) -> void:
     else:
       blocked_clock = 0.0
 
+func _update_hunt(delta: float) -> void:
+  if release_remaining > 0.0:
+    release_remaining = maxf(0.0, release_remaining - delta)
+    if release_remaining == 0.0 and search_after_release:
+      search_after_release = false
+      _start_search()
+    else:
+      if path_finished:
+        _next_patrol_route()
+      return
+  var hidden := _in_refuge()
+  if hidden and state in ["suspicious", "chasing"]:
+    _start_search()
+  if path_finished and (state == "patrol" or (state == "searching" and hidden)):
+    _next_patrol_route()
+  if state == "searching" and state_elapsed >= SEARCH_TIME:
+    tension.stop()
+    release_remaining = 3.0
+    _return_to_patrol()
+    return
+  repath_clock += delta
+  if repath_clock < repath_interval:
+    return
+  repath_clock = 0.0
+  var distance := body.global_position.distance_to(game.cart.global_position)
+  player_visible = distance <= NOTICE_RANGE and not hidden and _has_line_of_sight()
+  if not player_visible:
+    if state in ["suspicious", "chasing"]:
+      _start_search()
+    return
+  if state in ["patrol", "searching"]:
+    _set_state("suspicious")
+    if not tension.playing:
+      tension.volume_db = -42.0
+      tension.play()
+  elif state == "suspicious" and distance <= CONFIRM_RANGE:
+    _set_state("chasing")
+    golem.set_chasing(true)
+    golem.play_roar()
+    if not tension.playing:
+      tension.play()
+  last_seen = game.cart.global_position
+  var branch := _refuge_branch()
+  if branch >= 0:
+    # At the mouth the cart can still be seen. Do not follow it down the siding.
+    last_seen = _station_position(game.neighbors[branch][0])
+  _repath(last_seen)
+
+func _start_search() -> void:
+  player_visible = false
+  golem.set_chasing(false)
+  golem.play_state("walk")
+  _set_state("searching")
+  _repath(last_seen)
+
 func _repath(destination: Vector3) -> void:
-  chase_path = navigator.find_path(body.global_position, destination)
+  chase_path = navigator.find_path(game.to_local(body.global_position), game.to_local(destination))
+  for i in range(chase_path.size()):
+    chase_path[i] = game.to_global(chase_path[i])
   if state == "approaching":
     var base_path := chase_path.duplicate()
     for i in range(chase_path.size()):
@@ -298,14 +426,17 @@ func _repath(destination: Vector3) -> void:
   path_index = 0
   if chase_path.size() > 1 and body.global_position.distance_to(chase_path[0]) < 0.65:
     path_index = 1
-  path_distance = Navigator.length(chase_path)
+  path_finished = chase_path.is_empty()
 
 func capture() -> void:
   if state != "chasing":
     return
+  resume_speed = game.requested_speed
+  golem.stop_sounds()
   golem.set_chasing(false)
+  tension.stop()
   _set_state("braking")
-  game._set_status("Хранитель догнал вагонетку. Плавная остановка… Приготовьтесь вспомнить порядок кристаллов.")
+  game._set_status("Хранитель снова догнал вас. Плавная остановка…" if last_chance else "Хранитель догнал вагонетку. Приготовьтесь вспомнить порядок кристаллов.")
 
 func _prepare_approach() -> void:
   approach_target = _viewer_front_position()
@@ -350,7 +481,7 @@ func begin_trial() -> void:
   memory.start_trial(palette)
   _set_state("trial")
   _show_options()
-  game._set_status("Испытание памяти: 1–5 / ЛКМ — выбрать, E / Пробел — передать. В VR — луч/триггер или захват и передача.")
+  game._set_status("Луч и триггер — ответ · хват и отпускание у голема — передать" if game.xr_active else "1–5 / ЛКМ — выбрать · E / Пробел — ответить")
 
 func _show_options() -> void:
   _clear_choices()
@@ -422,31 +553,32 @@ func submit_answer(index: int) -> void:
     reward()
 
 func reward() -> void:
-  has_rune = true
-  _set_state("reward")
-  tension.stop()
   _clear_choices()
-  game.pickaxe.show()
-  var rune := Node3D.new()
-  rune.name = "ProtectiveRune"
-  game.get_view_camera().add_child(rune)
-  rune.position = Vector3(-0.29, -0.18, -0.65)
-  var ring := MeshInstance3D.new()
-  var mesh := TorusMesh.new()
-  mesh.inner_radius = 0.035
-  mesh.outer_radius = 0.055
-  mesh.rings = 12
-  mesh.ring_segments = 8
-  ring.mesh = mesh
-  ring.rotation.x = PI * 0.5
-  ring.material_override = game._mat(Color("87edce"), 0.1, true)
-  rune.add_child(ring)
-  rune.add_child(_label("ᚱ", Vector3(0, 0, 0.01), 0.0015))
-  game._set_status("Все три ответа верны. Хранитель дарит защитную руну и возвращает ваши кристаллы.")
+  _set_state("reward")
+  game._set_status("Ответы верны. Хранитель отпускает вас.")
 
 func fail(reason: String) -> void:
-  if state in ["attacking", "defeat", "banished", "escaped"]:
+  if state != "trial":
     return
+  last_chance = true
+  game._plan_escape()
+  game._set_status("%s. Последний шанс: доберитесь до выхода." % reason)
+  _release_player()
+
+func _release_player() -> void:
+  _clear_choices()
+  game.pickaxe.show()
+  tension.stop()
+  transferring = false
+  player_visible = false
+  release_remaining = RELEASE_TIME
+  search_after_release = last_chance
+  last_seen = game.cart.global_position
+  _retreat()
+  if game.moving:
+    game.requested_speed = resume_speed
+
+func _defeat(reason: String) -> void:
   _clear_choices()
   tension.stop()
   golem.set_chasing(false)
@@ -458,14 +590,13 @@ func fail(reason: String) -> void:
 
 func escape() -> void:
   _clear_choices()
-  _restore_lights()
   tension.stop()
-  golem.set_footsteps_enabled(false)
+  golem.stop_sounds()
   body.hide()
   _set_state("escaped")
 
 func blocks_controls() -> bool:
-  return state in ["braking", "approaching", "trial", "reward", "banishing", "attacking", "defeat"]
+  return state in ["braking", "approaching", "trial", "reward", "attacking", "defeat"]
 
 func freezes_cart() -> bool:
   return blocks_controls() and state != "braking"
@@ -500,6 +631,7 @@ func _perform_mouse_pick(position: Vector2) -> void:
       node = node.get_parent()
 
 func _clear_choices() -> void:
+  pending_mouse = false
   if game != null and game.xr_active:
     game.xr_rig.set_trial_targets([])
   choices.clear()
@@ -509,7 +641,7 @@ func _clear_choices() -> void:
 
 func _update_trial_label() -> void:
   if is_instance_valid(trial_label) and not memory.completed:
-    trial_label.text = "ХРАНИТЕЛЬ ШАХТЫ · %d / 3\nОтдай кристалл, добытый %d-м\nОсталось %.0f с · выберите и передайте" % [memory.current_round + 1, memory.ordinal(), ceilf(memory.time_remaining)]
+    trial_label.text = "ХРАНИТЕЛЬ ШАХТЫ · %d / %d\nОтдай кристалл, добытый %d-м\nОсталось %.0f с · выберите и передайте" % [memory.current_round + 1, memory.question_indices.size(), memory.ordinal(), ceilf(memory.time_remaining)]
 
 func _make_fade() -> void:
   var layer := CanvasLayer.new()
@@ -579,10 +711,6 @@ func _capture_radius() -> float:
     # the exclusion radius; a fixed 3.5 m catch alone is too late at cruise.
     return maxf(capture_distance, game.speed * game.speed / (2.0 * game.ACCELERATION) + 2.2)
   return capture_distance
-
-func _restore_lights() -> void:
-  for i in range(lights.size()):
-    lights[i].light_energy = light_energy[i]
 
 func _update_culling() -> void:
   var viewer: Vector3 = game.get_view_camera().global_position

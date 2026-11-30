@@ -55,6 +55,12 @@ func _initialize() -> void:
   memory.start_trial(palette, 123)
   memory.tick(30.1)
   check(memory.failed and not memory.completed, "Thirty seconds expires the entire trial")
+  var early = memory_script.new()
+  early.record(palette[0])
+  early.start_trial(palette, 123)
+  check(early.question_indices == [0] and not early.failed, "Early capture asks only about the one actually mined crystal")
+  var first_answer: int = early.options().find(palette[0])
+  check(early.answer(first_answer) and early.completed, "One real crystal can resolve an early trial")
   if failures == 0:
     print("PASS: rail-constrained paths, recorded crystal order, five choices, success, mistake and timeout")
   quit(1 if failures else 0)

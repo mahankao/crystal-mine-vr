@@ -14,12 +14,7 @@ func run() -> void:
   var game: Node3D = load("res://main.tscn").instantiate()
   root.add_child(game)
   game.set_process(false)
-  if not game.has_method("_adjust_speed"):
-    check(false, "Cart needs controllable speed and pause/resume on the current route")
-    game.queue_free()
-    await process_frame
-    quit(1)
-    return
+  game.guardian.set_physics_process(false)
   var speed_key := InputEventKey.new()
   speed_key.pressed = true
   speed_key.keycode = KEY_W
@@ -54,13 +49,9 @@ func run() -> void:
   stopped_at = game.travel_distance
   game._depart()
   check(game.travel_distance == stopped_at and game.target_node == trip_target, "A/X style resume does not restart trip")
-  var resume_steps := 0
-  while game.moving and resume_steps < 5000:
-    game._process(0.1)
-    resume_steps += 1
-  check(not game.moving, "Resumed route reaches its original destination")
-  game.current_node = game.layout.entrance
-  game._arrive()
+  _reach_node(game, trip_target)
+  check(game.current_node == trip_target and game.moving and game.speed > 0, "Resumed cart rolls through the first junction")
+  _place_cart(game, game.layout.entrance)
   var obstruction := StaticBody3D.new()
   obstruction.collision_layer = 16
   obstruction.collision_mask = 0
@@ -84,11 +75,10 @@ func run() -> void:
   game.camera.transform = camera_pose
   obstruction.free()
   game._depart()
-  resume_steps = 0
-  while game.moving and resume_steps < 5000:
-    game._process(0.1)
-    resume_steps += 1
-  check(not game.moving, "Removing obstruction permits continuation of the same trip")
+  _reach_node(game, trip_target)
+  check(game.current_node == trip_target, "Removing obstruction permits continuation of the same trip")
+  _test_switches(game)
+  _place_cart(game, game.layout.entrance)
   for id in game.layout.ore:
     var mesh: MeshInstance3D = game.ore_nodes[id].get_child(0).get_child(0)
     var material: StandardMaterial3D = mesh.material_override
@@ -151,11 +141,8 @@ func run() -> void:
   check(route[0].is_equal_approx(game.layout.points[deposit_id]), "Reverse trip starts at the dead end")
   check(route[-1].is_equal_approx(game.layout.points[game.target_node]), "Reverse trip ends at its neighbor")
   var end_id: int = game.target_node
-  var count := 0
-  while game.moving and count < 5000:
-    game._process(0.1)
-    count += 1
-  check(not game.moving and game.current_node == end_id, "Cart completes a real trip at its destination")
+  _reach_node(game, end_id)
+  check(game.moving and game.speed > 0 and game.current_node == end_id, "Cart returns from siding through the junction without stopping")
   check(game.cart.position.is_equal_approx(game.layout.points[end_id]), "Cart ends exactly on rails at station")
   # Exercise every actual path in both directions, including the long loops.
   var trips := 0
@@ -163,17 +150,14 @@ func run() -> void:
     for reverse in [false, true]:
       var start: int = edge[1] if reverse else edge[0]
       var destination: int = edge[0] if reverse else edge[1]
-      game.current_node = start
-      game._arrive()
+      _place_cart(game, start)
       game.selected_index = game._options().find(destination)
       game._depart()
-      count = 0
-      while game.moving and count < 5000:
-        game._process(0.1)
-        count += 1
-      check(not game.moving and game.current_node == destination, "Every route must complete in both directions")
+      _reach_node(game, destination)
+      check(game.current_node == destination, "Every route must complete in both directions")
       check(game.cart.position.is_equal_approx(game.layout.points[destination]), "Every trip ends on its station")
       trips += 1
+  game.moving = false
   # The first junction is a T approached from the south: east is right, west left.
   game.current_node = 1
   game.cart.rotation.y = 0.0
@@ -192,3 +176,69 @@ func run() -> void:
   game.queue_free()
   await process_frame
   quit(1 if failures else 0)
+
+func _place_cart(game: Node3D, id: int) -> void:
+  game.moving = false
+  game.speed = 0.0
+  game.current_node = id
+  game._arrive()
+
+func _reach_node(game: Node3D, id: int) -> void:
+  for tick in range(1600):
+    if game.current_node == id:
+      return
+    game._process(0.1)
+
+func _test_switches(game: Node3D) -> void:
+  for direction in [-1, 1]:
+    _place_cart(game, game.layout.entrance)
+    game._depart()
+    var junction: int = game.target_node
+    var chosen: int = game.junction_routes[direction]
+    for tick in range(1600):
+      if game.travel_length - game.travel_distance <= 10.0:
+        break
+      game._process(0.1)
+    game.xr_rig.route_step_requested.emit(direction)
+    check(game.queued_route == chosen, "Touch horizontal input queues the matching branch before the junction")
+    for tick in range(1600):
+      if game.travel_length - game.travel_distance <= 1.5:
+        break
+      game._process(0.1)
+    game._select_route(-direction)
+    check(game.queued_route == chosen, "Late command cannot change a locked switch")
+    var before: float = game.speed
+    _reach_node(game, junction)
+    check(game.moving and game.target_node == chosen and game.speed >= game.TURN_SPEED and absf(game.speed - before) < game.ACCELERATION, "Selected branch rolls through with smooth speed reduction")
+  var side_junction: int = game.neighbors[game.layout.ore.keys()[0]][0]
+  var from: int = game.neighbors[side_junction].filter(func(id: int): return id not in game.layout.ore)[0]
+  _place_cart(game, from)
+  game.selected_index = game._options().find(side_junction)
+  game._depart()
+  var straight: int = game.junction_routes[0]
+  check(game.queued_route == straight, "Straight track is the default at a through junction")
+  var side: int = -1 if game.junction_routes.has(-1) else 1
+  var deposit: int = game.junction_routes[side]
+  for tick in range(1600):
+    if game.travel_length - game.travel_distance <= 10.0:
+      break
+    game._process(0.1)
+  game._select_route(side)
+  check(game.queued_route == deposit, "Player can deliberately turn into the ore siding")
+  var straight_key := InputEventKey.new()
+  straight_key.keycode = KEY_Q
+  straight_key.pressed = true
+  game._unhandled_key_input(straight_key)
+  check(game.queued_route == straight, "Desktop straight reselects the through track")
+  _reach_node(game, side_junction)
+  check(game.moving and game.speed > 0 and game.target_node == straight, "Cart rolls straight through the selected junction")
+  _place_cart(game, from)
+  game.selected_index = game._options().find(side_junction)
+  game._depart()
+  for tick in range(1600):
+    if game.travel_length - game.travel_distance <= 10.0:
+      break
+    game._process(0.1)
+  game.xr_rig.route_step_requested.emit(side)
+  _reach_node(game, deposit)
+  check(game.current_node == deposit and not game.moving and game.speed == 0.0, "Ore stop brakes and permits mining")

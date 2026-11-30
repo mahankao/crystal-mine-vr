@@ -1,18 +1,27 @@
 extends Node3D
 
 const Layout = preload("res://scripts/mine_layout.gd")
+const Navigator = preload("res://scripts/rail_navigator.gd")
 const Builder = preload("res://scripts/mine_builder.gd")
 const PICKAXE_MODEL = preload("res://assets/creative_trio/pickaxe.glb")
 const SPEED := 2.8
 const ACCELERATION := 1.2
 const CRYSTAL_GOAL := 9
+const SWITCH_WINDOW := 12.0
+const SWITCH_LOCK := 2.0
+const STRAIGHT_ANGLE := 0.6
+const TURN_SPEED := 1.8
 
 var layout: Dictionary
 var neighbors := {}
 var current_node := 0
-var previous_node := -1
 var selected_index := 0
 var target_node := -1
+var junction_routes := {}
+var queued_route := -1
+var queued_turn := 0.0
+var junction_heading := 0.0
+var exit_distances := {}
 var moving := false
 var travel_points := PackedVector3Array()
 var travel_distances := PackedFloat32Array()
@@ -105,7 +114,11 @@ func _process(delta: float) -> void:
       if _support_sweep(cart.global_transform, look_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25):
         requested_speed = 0.0
         _set_status("Впереди крепь: плавное торможение перед препятствием.")
-    var braking_speed := sqrt(maxf(0.0, 2.0 * ACCELERATION * (travel_length - travel_distance)))
+    var braking_speed := SPEED
+    if junction_routes.is_empty():
+      braking_speed = sqrt(maxf(0.0, 2.0 * ACCELERATION * (travel_length - travel_distance)))
+    elif absf(queued_turn) >= STRAIGHT_ANGLE:
+      braking_speed = sqrt(TURN_SPEED * TURN_SPEED + 2.0 * ACCELERATION * (travel_length - travel_distance))
     if guardian.state == "braking":
       braking_speed = 0.0
     speed = move_toward(speed, minf(requested_speed, braking_speed), ACCELERATION * delta)
@@ -118,13 +131,17 @@ func _process(delta: float) -> void:
     var fraction := clampf((next_distance - travel_distances[next_segment]) / segment_length, 0, 1)
     var next_position := travel_points[next_segment].lerp(travel_points[next_segment + 1], fraction)
     var ahead := (travel_points[next_segment + 1] - travel_points[next_segment]).normalized()
-    var next_yaw := lerp_angle(cart.rotation.y, atan2(-ahead.x, -ahead.z), minf(1.0, delta * 3.0))
+    var heading := _track_yaw(ahead)
+    if queued_route >= 0:
+      var turn_weight := (1.0 - smoothstep(0.0, SWITCH_LOCK, travel_length - next_distance)) * 0.5
+      heading += queued_turn * turn_weight
+    var next_yaw := lerp_angle(cart.rotation.y, heading, 1.0 - exp(-delta * 3.0))
     var next_pose := global_transform * Transform3D(Basis(Vector3.UP, next_yaw), next_position)
     var view := get_view_camera()
     var next_head := next_pose * cart.global_transform.affine_inverse() * view.global_transform
     if xr_active and xr_rig.comfort_keep_world_heading:
       next_head = view.global_transform
-      next_head.origin += next_pose.origin - cart.global_position
+      next_head.origin += next_pose * xr_rig.position - xr_rig.global_position
     if _support_sweep(cart.global_transform, next_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25) or _support_sweep(view.global_transform, next_head, Vector3.ONE * 0.2):
       speed = 0.0
       requested_speed = 0.0
@@ -135,12 +152,15 @@ func _process(delta: float) -> void:
       travel_segment = next_segment
       cart.position = next_position
       cart.rotation.y = next_yaw
-    if travel_length - travel_distance < 0.015:
-      moving = false
-      speed = 0.0
-      previous_node = current_node
+    if travel_length - travel_distance <= 0.001 and guardian.state != "braking":
       current_node = target_node
-      _arrive()
+      if queued_route >= 0:
+        visited[current_node] = true
+        _start_route(queued_route)
+      else:
+        moving = false
+        speed = 0.0
+        _arrive()
   marker.visible = not moving and not finished and not guardian.blocks_controls()
   var head := get_view_camera().global_transform
   safety_opacity = move_toward(safety_opacity, 1.0 if _support_sweep(head, head, Vector3.ONE * 0.16) else 0.0, delta * 3.0)
@@ -163,13 +183,11 @@ func _unhandled_key_input(event: InputEvent) -> void:
     return
   match event.keycode:
     KEY_A, KEY_LEFT:
-      if not moving and not finished:
-        selected_index = posmod(selected_index - 1, _options().size())
-        _update_marker()
+      _select_route(-1)
     KEY_D, KEY_RIGHT:
-      if not moving and not finished:
-        selected_index = posmod(selected_index + 1, _options().size())
-        _update_marker()
+      _select_route(1)
+    KEY_Q:
+      _select_route(0)
     KEY_E, KEY_SPACE:
       if not moving and not finished:
         _mine()
@@ -192,21 +210,98 @@ func _options() -> Array:
   return choices
 
 func _route_to(id: int) -> PackedVector3Array:
-  var route: PackedVector3Array = layout.routes[Layout.edge_key(current_node, id)].duplicate()
-  if current_node > id:
+  return _route_between(current_node, id)
+
+func _route_between(from: int, to: int) -> PackedVector3Array:
+  var route: PackedVector3Array = layout.routes[Layout.edge_key(from, to)].duplicate()
+  if from > to:
     route.reverse()
   return route
 
 func _relative_angle(id: int) -> float:
   var route := _route_to(id)
   var direction := route[mini(5, route.size() - 1)] - route[0]
-  return wrapf(cart.rotation.y - atan2(-direction.x, -direction.z), -PI, PI)
+  return wrapf(cart.rotation.y - _track_yaw(direction), -PI, PI)
+
+func _track_yaw(direction: Vector3) -> float:
+  return atan2(-direction.x, -direction.z)
+
+func _switch_direction(angle: float) -> int:
+  return 0 if absf(angle) < STRAIGHT_ANGLE else int(signf(angle))
+
+func _select_route(direction: int) -> void:
+  if finished or guardian.blocks_controls():
+    return
+  if moving:
+    var distance := travel_length - travel_distance
+    if distance <= SWITCH_WINDOW and distance > SWITCH_LOCK and junction_routes.has(direction):
+      _queue_route(junction_routes[direction])
+    return
+  var choices := _options()
+  if direction == 0:
+    for i in range(choices.size()):
+      if absf(_relative_angle(choices[i])) < STRAIGHT_ANGLE:
+        selected_index = i
+        break
+  elif not choices.is_empty():
+    selected_index = posmod(selected_index + direction, choices.size())
+  _update_marker()
+
+func _plan_junction() -> void:
+  junction_routes.clear()
+  queued_route = -1
+  queued_turn = 0.0
+  if target_node == layout.entrance or target_node == layout.exit or target_node in layout.ore:
+    return
+  junction_heading = _track_yaw(travel_points[-1] - travel_points[-2])
+  var angles := {}
+  var best_score := INF
+  for next in neighbors[target_node]:
+    if next == current_node:
+      continue
+    var route := _route_between(target_node, next)
+    var angle := wrapf(junction_heading - _track_yaw(route[1] - route[0]), -PI, PI)
+    var direction := _switch_direction(angle)
+    if not angles.has(direction) or absf(angle) < angles[direction]:
+      angles[direction] = absf(angle)
+      junction_routes[direction] = next
+    # Prefer straight, then a through tunnel when the track ends at a T.
+    var score := absf(angle) + (TAU if direction != 0 and next in layout.ore else 0.0)
+    if not exit_distances.is_empty():
+      score = Navigator.length(route) + exit_distances[next]
+    if score < best_score or (is_equal_approx(score, best_score) and next < queued_route):
+      best_score = score
+      _queue_route(next)
+
+func _queue_route(destination: int) -> void:
+  var route := _route_between(target_node, destination)
+  queued_route = destination
+  queued_turn = wrapf(_track_yaw(route[1] - route[0]) - junction_heading, -PI, PI)
+
+func _plan_escape() -> void:
+  for id in layout.points:
+    exit_distances[id] = Navigator.length(guardian.navigator.find_path(layout.points[id], layout.points[layout.exit]))
+  if moving and travel_length - travel_distance > SWITCH_LOCK:
+    _plan_junction()
+
+func _junction_hint() -> String:
+  var labels := PackedStringArray()
+  for direction in [-1, 0, 1]:
+    if junction_routes.has(direction):
+      var label: String = {-1: "←", 0: "↑", 1: "→"}[direction]
+      var route: int = junction_routes[direction]
+      if route in layout.ore:
+        label += " " + layout.ore[route][0]
+      labels.append("[%s]" % label if route == queued_route else label)
+  if travel_length - travel_distance <= SWITCH_LOCK:
+    return "Путь выбран · " + "  ".join(labels)
+  return ("Стик ← / → · клик ↑" if xr_active else "A ← / Q ↑ / D →") + "   " + "  ".join(labels)
 
 func _direction_name(id: int) -> String:
   var angle := _relative_angle(id)
   if absf(angle) > 2.3:
     return "↶ НАЗАД"
-  if absf(angle) < 0.6:
+  if absf(angle) < STRAIGHT_ANGLE:
     return "↑ ПРЯМО"
   return "← НАЛЕВО" if angle < 0 else "НАПРАВО →"
 
@@ -219,7 +314,15 @@ func _depart() -> void:
   var choices := _options()
   if choices.is_empty():
     return
-  target_node = choices[selected_index]
+  speed = 0.0
+  requested_speed = SPEED
+  moving = true
+  marker.visible = false
+  _start_route(choices[selected_index])
+  _set_status(_ride_controls())
+
+func _start_route(destination: int) -> void:
+  target_node = destination
   travel_points = _route_to(target_node)
   travel_distances = PackedFloat32Array([0.0])
   travel_length = 0.0
@@ -228,11 +331,12 @@ func _depart() -> void:
     travel_distances.append(travel_length)
   travel_distance = 0.0
   travel_segment = 0
-  speed = 0.0
-  requested_speed = SPEED
-  moving = true
-  marker.visible = false
-  _set_status("W / ↑ — быстрее, S / ↓ — медленнее, B — плавная остановка. A / X в VR — продолжить путь.")
+  _plan_junction()
+
+func _ride_controls() -> String:
+  if xr_active:
+    return "Стик вперёд / назад — скорость · A/X — ехать · B/Y — добыть"
+  return "W / S — скорость · B — стоп · A / Q / D — путь · E — добыть"
 
 func _adjust_speed(step: int) -> void:
   if finished or guardian.blocks_controls():
@@ -279,25 +383,27 @@ func _arrive() -> void:
   var smallest_angle := INF
   for i in range(choices.size()):
     var angle := absf(_relative_angle(choices[i]))
+    if not exit_distances.is_empty():
+      angle = Navigator.length(_route_to(choices[i])) + exit_distances[choices[i]]
     if angle < smallest_angle:
       smallest_angle = angle
       selected_index = i
   if current_node == layout.exit:
-    if crystals >= CRYSTAL_GOAL:
+    if crystals >= CRYSTAL_GOAL or guardian.last_chance:
       finished = true
       guardian.escape()
-      _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м · R — новая поездка" % [crystals, total_distance])
+      _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м" % [crystals, total_distance])
     else:
       _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
-  elif current_node == layout.entrance:
-    if remaining[current_node] > 0:
-      _set_status("Первый кристалл впереди справа! E / Пробел — ударить киркой и собрать. W — отправиться в шахту.")
-    else:
-      _set_status("Первый кристалл собран. Найдите ещё кристаллы в забоях и дальний выход. W — ехать.")
   elif current_node in layout.ore:
-    _set_status("%s · E / Пробел — собрать кристалл. W — вернуться из забоя." % layout.ore[current_node][0] if remaining[current_node] > 0 else "Кристалл уже собран. W — вернуться к развилке.")
+    var mine := "B/Y" if xr_active else "E / Пробел"
+    var depart := "A/X" if xr_active else "W"
+    if remaining[current_node] > 0:
+      _set_status("%s · %s — добыть · %s — ехать" % [layout.ore[current_node][0], mine, depart])
+    else:
+      _set_status("Кристалл собран · %s — ехать" % depart)
   else:
-    _set_status("Развилка · A / D — выбрать рельсы · W — ехать. Знакомые штольни отмечены в списке.")
+    _set_status(_ride_controls())
   _update_marker()
 
 func _update_marker() -> void:
@@ -311,11 +417,13 @@ func _update_marker() -> void:
   marker.rotation.y = atan2(-direction.x, -direction.z)
 
 func _mine() -> void:
+  if moving or finished or guardian.blocks_controls():
+    return
   if current_node not in layout.ore:
     _set_status("Здесь нет залежи. Ищите боковые забои с цветными отблесками.")
     return
   if remaining[current_node] <= 0:
-    _set_status("Этот кристалл уже собран. W — ехать дальше.")
+    _set_status("Этот кристалл уже собран. " + _ride_controls())
     return
   remaining[current_node] -= 1
   crystals += 1
@@ -328,10 +436,8 @@ func _mine() -> void:
   pick_tween = create_tween()
   pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
   pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
-  if guardian.state == "awakening":
-    return
   if current_node == layout.entrance:
-    _set_status("Получилось! Первый кристалл собран. W — ехать; A / D — выбирать путь. Для выхода нужно 9 кристаллов.")
+    _set_status("Первый кристалл собран. Для выхода нужно 9 кристаллов. " + _ride_controls())
     return
   _set_status("+1 %s · %d / %d. %s" % [layout.ore[current_node][0], crystals, CRYSTAL_GOAL, "Теперь найдите дальний выход!" if crystals >= CRYSTAL_GOAL else "Исследуйте другие забои."])
 
@@ -422,7 +528,7 @@ func _make_ui() -> void:
   status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
   stack.add_child(status)
   var legend := Label.new()
-  legend.text = "W / ↑ — быстрее   S / ↓ — медленнее   B — стоп   A / D — путь   E — кирка   ПКМ — взгляд   R — заново"
+  legend.text = "W / ↑ — быстрее   S / ↓ — медленнее   B — стоп   A / Q / D — путь   E — кирка   ПКМ — взгляд   R — заново"
   legend.add_theme_font_size_override("font_size", 14)
   legend.add_theme_color_override("font_color", Color("829397"))
   stack.add_child(legend)
@@ -431,9 +537,11 @@ func _update_ui() -> void:
   hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
   inventory.text = _inventory_text(true)
   if guardian.blocks_controls():
-    info.text = "Хранитель шахты · %s" % {"braking": "плавная остановка", "approaching": "приближается", "trial": "испытание памяти — %.0f с" % ceilf(guardian.memory.time_remaining), "reward": "защитная руна", "banishing": "испытание пройдено", "attacking": "неверный ответ", "defeat": "поражение"}.get(guardian.state, "")
+    info.text = "Хранитель шахты · %s" % {"braking": "плавная остановка", "approaching": "приближается", "trial": "испытание памяти — %.0f с" % ceilf(guardian.memory.time_remaining), "reward": "испытание пройдено", "attacking": "неверный ответ", "defeat": "поражение"}.get(guardian.state, "")
   elif moving:
-    info.text = "%s · ещё %.0f м · %.1f / %.1f м/с" % ["Остановка на рельсах" if speed < 0.01 and requested_speed == 0 else "В пути", travel_length - travel_distance, speed, requested_speed]
+    info.text = "%s · %.0f м · %.1f м/с" % ["Стоп" if speed < 0.01 and requested_speed == 0 else "В пути", travel_length - travel_distance, speed]
+    if not junction_routes.is_empty() and travel_length - travel_distance <= SWITCH_WINDOW:
+      info.text += "   " + _junction_hint()
   elif finished:
     info.text = "Поверхность · исследовано %d из %d остановок" % [visited.size(), layout.points.size()]
   else:
@@ -445,6 +553,8 @@ func _update_ui() -> void:
       var text := _direction_name(id) + known
       labels.append("[ %s ]" % text if i == selected_index else text)
     info.text = "%s   |   %s" % [layout.names[current_node], "     ".join(labels)]
+  if guardian.last_chance and not finished and not guardian.blocks_controls():
+    info.text += "   Последний шанс · к выходу"
   if xr_active:
     xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
     xr_hud.text = "%d / %d кристаллов\n%s\n%s\n%s" % [crystals, CRYSTAL_GOAL, _inventory_text(false), info.text, status.text]
@@ -477,7 +587,7 @@ func _make_xr_rig() -> void:
   cart.add_child(xr_rig)
   xr_active = xr_rig.try_initialize()
   xr_rig.depart_requested.connect(_xr_depart)
-  xr_rig.route_step_requested.connect(_xr_route_step)
+  xr_rig.route_step_requested.connect(_select_route)
   xr_rig.speed_adjust_requested.connect(_adjust_speed)
   xr_rig.mine_requested.connect(_xr_mine)
   xr_rig.choice_requested.connect(func(index: int): guardian.submit_answer(index))
@@ -498,11 +608,6 @@ func _xr_depart() -> void:
     get_tree().reload_current_scene()
   elif not finished and not guardian.blocks_controls():
     _depart()
-
-func _xr_route_step(step: int) -> void:
-  if not moving and not finished and not guardian.blocks_controls():
-    selected_index = posmod(selected_index + step, _options().size())
-    _update_marker()
 
 func _xr_mine() -> void:
   if not moving and not finished and not guardian.blocks_controls():

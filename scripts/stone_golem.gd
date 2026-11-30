@@ -68,6 +68,10 @@ func set_footsteps_enabled(enabled: bool) -> void:
 	if not enabled:
 		$Footstep.stop()
 
+func stop_sounds() -> void:
+	set_footsteps_enabled(false)
+	$Roar.stop()
+
 func play_roar() -> void:
 	if not _vanishing:
 		$Roar.play()

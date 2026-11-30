@@ -112,6 +112,8 @@ func _on_button_pressed(action: String, hand: XRController3D) -> void:
 	match action:
 		"ax_button":
 			depart_requested.emit()
+		"route_straight":
+			route_step_requested.emit(0)
 		"by_button":
 			mine_requested.emit()
 		"trigger_click", "select_button":

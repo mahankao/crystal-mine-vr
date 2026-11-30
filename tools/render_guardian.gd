@@ -22,7 +22,7 @@ func capture() -> void:
   for deposit in game.ore_nodes.values():
     deposit.hide()
   game.crystals = 6
-  game._set_status("Хранитель шахты пробудился после шестого кристалла.")
+  game._set_status("Хранитель патрулирует штольни.")
   game._update_ui()
   guardian.golem.play_state("idle")
   await save_view("appearance")
@@ -41,8 +41,13 @@ func capture() -> void:
         break
     guardian.advance(0.6)
     await process_frame
-  await save_view("rune")
+  guardian.advance(1.1)
+  await save_view("release")
+  guardian.begin_trial()
   guardian.fail("Неверный кристалл")
+  guardian._set_state("chasing")
+  guardian.capture()
+  guardian._physics_process(0.016)
   guardian.advance(2.0)
   await save_view("defeat")
   game.queue_free()

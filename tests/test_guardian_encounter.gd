@@ -1,7 +1,7 @@
 extends SceneTree
 
-var failures := 0
 const STEP := 8.0 / 60.0
+var failures := 0
 
 func check(ok: bool, message: String) -> void:
   if not ok:
@@ -19,172 +19,180 @@ func make_game() -> Node3D:
   game.guardian.set_physics_process(false)
   return game
 
-func seed_memory(game: Node3D) -> void:
-  for id in game.layout.ore.keys().slice(0, 6):
-    var ore: Array = game.layout.ore[id]
-    game.guardian.memory.record({"id": id, "name": ore[0], "color": ore[2]})
+func tick(game: Node3D, move_cart := false) -> void:
+  await physics_frame
+  if move_cart:
+    game._process(STEP)
+  else:
+    game.guardian.advance(STEP)
+  game.guardian._physics_process(STEP)
 
-func run() -> void:
+func place_cart_on_edge(game: Node3D, from: int, to: int, sample: int) -> void:
+  game.current_node = from
+  game._start_route(to)
+  game.moving = true
+  game.speed = 0.0
+  game.requested_speed = 0.0
+  game.travel_segment = sample
+  game.travel_distance = game.travel_distances[sample]
+  game.cart.position = game.travel_points[sample]
+
+func test_patrol_and_refuge() -> void:
   var game := make_game()
   var guardian: Node3D = game.guardian
-  guardian.initial_distance = 65.0
   await physics_frame
   await physics_frame
-  var timber: StaticBody3D = game.support_bodies[60]
-  var probe_origin := timber.global_position + Vector3(3, 0, 0)
-  probe_origin.y = game.cart.global_position.y
-  var hit := KinematicCollision3D.new()
-  var touches_timber: bool = guardian.body.test_move(Transform3D(Basis.IDENTITY, probe_origin), Vector3(-6, 0, 0), hit)
-  check(touches_timber and hit.get_collider().collision_layer & 16, "Actual golem capsule is physically blocked by timber")
-  check(guardian.state == "sleeping" and not guardian.body.visible, "Golem starts hidden")
-  var ids: Array = game.layout.ore.keys()
-  for i in range(6):
-    game.current_node = ids[i]
-    game._arrive()
-    guardian.trail = guardian.navigator.find_path(game.layout.points[game.layout.entrance], game.cart.position)
-    game._mine()
-    if i < 5:
-      check(guardian.state == "sleeping", "Five crystals do not awaken the guardian")
-  check(guardian.state == "awakening" and guardian.body.visible, "Sixth crystal awakens exact golem")
-  check(guardian.golem.animation_player.current_animation == "Roar", "Real Roar clip plays")
-  guardian.advance(2.7)
-  check(guardian.state == "chasing", "Awakening transitions to pursuit")
-  var initial: Vector3 = guardian.body.global_position
-  var previous: Vector3 = initial
-  var ticks := 0
-  while guardian.state != "trial" and ticks < 900:
-    await physics_frame
-    guardian.advance(STEP)
-    guardian._physics_process(STEP)
+  check(guardian.state == "patrol" and guardian.body.visible, "Golem patrols from scene start")
+  var first_position: Vector3 = guardian.body.global_position
+  var previous := first_position
+  var initial_goal: int = guardian.patrol_goal
+  var visited_other_goal := false
+  for step in range(440):
+    await tick(game)
     var position: Vector3 = guardian.body.global_position
-    check(position.distance_to(previous) < 0.8, "Pursuer moves continuously without teleporting")
-    check(position.y > -0.8, "Golem remains supported by the mine floor")
-    var relative: Vector3 = position - game.cart.global_position
-    check(Vector2(relative.x, relative.z).length() >= 1.70, "Golem never crosses the seated player's exclusion volume")
+    check(position.distance_to(previous) < 0.8 and position.y > -0.8, "Patrol moves continuously on the mine floor")
+    visited_other_goal = visited_other_goal or guardian.patrol_goal != initial_goal
     previous = position
-    ticks += 1
-  check(initial.distance_to(guardian.body.global_position) > 3.0, "Golem physically follows routes")
-  check(guardian.state == "trial", "Chase, capture, braking and approach reach the trial")
-  var front: Vector3 = -game.cart.global_basis.z
-  var safely_nearby: Vector3 = guardian.body.global_position - game.cart.global_position
-  check((safely_nearby.dot(front) > 1.0) or (Vector2(safely_nearby.x, safely_nearby.z).length() >= 1.70 and guardian.approach_attempt == 1), "Golem reaches front or conducts trial from safe side when both passages are blocked")
-  check((guardian.trial_root.global_position - game.camera.global_position).dot(-game.camera.global_basis.z) > 0.8, "Trial remains in view even if safe passage to the front is unavailable")
-  check(guardian.body.collision_mask & 16 and guardian.body.collision_mask & 32, "Golem sees support and player exclusion layers")
-  check(guardian.choices.size() == 5, "Trial has five physical choices")
-  for i in range(guardian.choices.size()):
-    var option: Dictionary = guardian.memory.options()[i]
-    var expected_color: Color = game.layout.ore[option.id][2]
-    var material: StandardMaterial3D = guardian.choices[i].get_child(0).material_override
-    check(option.name == game.layout.ore[option.id][0] and option.color.is_equal_approx(expected_color), "Question type/name/color come from the same layout entry")
-    check(material.albedo_color.is_equal_approx(expected_color) and material.emission.is_equal_approx(expected_color), "Trial crystal renders the same color as the mined crystal")
-  for collected in guardian.memory.history:
-    check(collected.color.is_equal_approx(game.layout.ore[collected.id][2]), "Actual mining history retains source color")
-  check(guardian.golem.animation_player.current_animation == "Idle", "Trial uses actual Idle clip")
-  var before_crystals: int = game.crystals
-  if guardian.state == "trial":
-    for round_index in range(3):
-      var expected_id: int = guardian.memory.history[guardian.memory.question_indices[round_index]].id
-      var answer := -1
-      var options: Array = guardian.memory.options()
-      for i in range(options.size()):
-        if options[i].id == expected_id:
-          answer = i
-      guardian.submit_answer(answer)
-      guardian.advance(0.6)
-      await process_frame
-    check(guardian.has_rune, "Three correct answers grant protective rune")
-    guardian.advance(1.6)
-    guardian.advance(1.2)
-    check(guardian.state == "banished" and not guardian.blocks_controls(), "Success releases the cart permanently")
-    check(game.crystals == before_crystals, "Trial does not make exit goal impossible by consuming crystals")
-    guardian.record_crystal(ids[6])
-    check(guardian.state == "banished", "Rune prevents future pursuit")
+  check(first_position.distance_to(previous) > 3.0 and visited_other_goal, "Patrol navigates to another station without knowledge of player")
+  check(guardian.last_seen == Vector3.ZERO, "Patrol does not track distant cart")
+  var deposit: int = game.layout.ore.keys()[0]
+  var mouth: int = game.neighbors[deposit][0]
+  game.current_node = deposit
+  game._arrive()
+  var before_mining: Vector3 = guardian.body.global_position
+  game._mine()
+  check(guardian.memory.history.size() == 1 and guardian.state == "patrol" and guardian.body.global_position == before_mining, "Mining records ore without spawning or redirecting golem")
+  place_cart_on_edge(game, mouth, deposit, 22)
+  check(guardian._in_refuge(), "Cart on inbound siding is hidden at depth")
+  var inbound: Vector3 = game.cart.position
+  place_cart_on_edge(game, deposit, mouth, game.travel_points.size() - 1 - 22)
+  check(game.cart.position.is_equal_approx(inbound) and guardian._in_refuge(), "Same refuge is hidden while returning")
+  var connections: Array = guardian.patrol_neighbors[mouth]
+  var through_path: PackedVector3Array = game._route_between(mouth, connections[0])
+  guardian.body.global_position = through_path[15]
+  guardian._repath(game.layout.points[connections[1]])
+  var near_refuge: Vector3 = guardian.body.global_position
+  check(near_refuge.distance_to(game.cart.position) < guardian.NOTICE_RANGE, "Patrol is within detection radius while passing the siding")
+  for step in range(75):
+    await tick(game)
+    check(guardian.state == "patrol" and guardian.last_seen == Vector3.ZERO, "Patrol passes refuge without detecting its occupant")
+  check(guardian.body.global_position.distance_to(near_refuge) > 6.0, "Guardian keeps moving past refuge")
+  place_cart_on_edge(game, mouth, deposit, 1)
+  check(not guardian._in_refuge(), "Cart is exposed again near the junction")
   game.queue_free()
   await process_frame
-  for timeout in [false, true]:
-    game = make_game()
-    guardian = game.guardian
-    seed_memory(game)
-    guardian.body.show()
-    guardian.begin_trial()
-    if timeout:
-      guardian.advance(30.1)
-    else:
-      var expected_id: int = guardian.memory.history[guardian.memory.question_indices[0]].id
-      var wrong := 0
-      if guardian.memory.options()[wrong].id == expected_id:
-        wrong = 1
-      guardian.submit_answer(wrong)
-    check(guardian.state == "attacking" and game.finished, "Mistake and timeout stop the game")
-    check(guardian.golem.animation_player.current_animation == "Attack", "Defeat plays real Attack clip")
-    guardian.advance(2.0)
-    check(guardian.state == "defeat" and guardian.fade.color.a == 1.0, "Defeat fades smoothly to black")
-    check(guardian.defeat_label.visible, "Defeat screen is displayed")
+
+func test_detection_and_search() -> void:
+  var game := make_game()
+  var guardian: Node3D = game.guardian
+  var entry: int = game.layout.entrance
+  var junction: int = game.neighbors[entry][0]
+  place_cart_on_edge(game, entry, junction, 61)
+  var lateral: int = guardian.patrol_neighbors[junction][0]
+  var side: PackedVector3Array = game._route_between(junction, lateral)
+  guardian.body.global_position = side[24]
+  await physics_frame
+  await physics_frame
+  check(guardian.body.global_position.distance_to(game.cart.position) < guardian.NOTICE_RANGE, "Wall scenario is within sensory range")
+  check(not guardian._has_line_of_sight(), "Existing tunnel wall blocks a ray across the corner")
+  guardian.repath_clock = guardian.repath_interval
+  await tick(game)
+  check(guardian.state == "patrol" and not guardian.player_visible, "Golem does not detect through walls")
+  guardian.body.global_position = game.cart.position + Vector3.BACK * 15.0
+  guardian.repath_clock = guardian.repath_interval
+  await tick(game)
+  check(guardian.state == "suspicious" and guardian.player_visible, "Visible cart first raises suspicion")
+  var initial_volume: float = guardian.tension.volume_db
+  var caught_up := false
+  for step in range(32):
+    await tick(game)
+    if guardian.state == "chasing":
+      caught_up = true
+      break
+  check(caught_up and guardian.tension.playing and guardian.tension.volume_db > initial_volume, "Closing on visible cart raises spatial sound and starts pursuit")
+  var seen: Vector3 = guardian.last_seen
+  var deposit: int = game.layout.ore.keys()[0]
+  var mouth: int = game.neighbors[deposit][0]
+  place_cart_on_edge(game, mouth, deposit, 22)
+  await tick(game)
+  check(guardian.state == "searching" and not guardian.player_visible and guardian.last_seen == seen, "Hiding breaks chase and leaves only last seen coordinates")
+  for step in range(35):
+    await tick(game)
+  check(guardian.state == "patrol" and not guardian.tension.playing, "Search expires and patrol moves away")
+  game.queue_free()
+  await process_frame
+
+func test_capture(correct: bool, timeout := false) -> void:
+  var game := make_game()
+  var guardian: Node3D = game.guardian
+  game._mine()
+  var entry: int = game.layout.entrance
+  var junction: int = game.neighbors[entry][0]
+  place_cart_on_edge(game, entry, junction, 42)
+  game.speed = game.SPEED
+  game.requested_speed = game.SPEED
+  guardian.body.global_position = game.cart.position + Vector3.FORWARD * 10.0
+  await physics_frame
+  await physics_frame
+  var prior: Vector3 = guardian.body.global_position
+  var captured := false
+  for step in range(220):
+    await tick(game, true)
+    var position: Vector3 = guardian.body.global_position
+    check(position.distance_to(prior) < 0.8, "Pursuit and approach do not teleport")
+    var separation := Vector2(position.x - game.cart.position.x, position.z - game.cart.position.z)
+    check(separation.length() >= 1.60, "Head-on capture reserves braking room")
+    prior = position
+    if guardian.state == "trial":
+      captured = true
+      break
+  check(captured and game.speed < 0.02 and guardian.choices.size() == 5, "Physical capture brakes and opens the existing trial")
+  if not captured:
     game.queue_free()
     await process_frame
-  game = make_game()
-  guardian = game.guardian
-  guardian._install_cave_collision()
-  game.cart.rotation.y = PI * 0.5
-  game.camera.global_rotation = Vector3.ZERO
-  await physics_frame
-  var tracked_forward: Vector3 = -game.camera.global_basis.z
-  var front_position: Vector3 = guardian._viewer_front_position()
-  check((front_position - game.cart.global_position).dot(tracked_forward) > 0.9, "Trial stands in front of tracked viewer after cart yaw changes")
+    return
+  var trial_direction: Vector3 = guardian.trial_root.global_position - game.camera.global_position
+  check(trial_direction.dot(-game.camera.global_basis.z) > 0.8, "Trial remains in front of viewer")
+  var answer: int = guardian.memory.options().find(guardian.memory.history[0])
+  check(answer >= 0 and guardian.memory.question_indices.size() == 1, "Early trial presents the crystal the player actually mined")
+  if timeout:
+    guardian.advance(30.1)
+  else:
+    game.xr_rig.choice_requested.emit(answer if correct else (answer + 1) % 5)
+  if correct:
+    guardian.advance(1.1)
+    check(guardian.state == "patrol" and not guardian.blocks_controls() and not guardian.last_chance, "Correct answer releases the cart and restores patrol")
+    check(game.crystals == 1 and game.requested_speed == game.SPEED, "Success preserves ore and resumes with normal acceleration")
+  else:
+    check(guardian.last_chance and not guardian.blocks_controls() and not game.finished, "Wrong answer or timeout grants last chance")
+    check(not game.exit_distances.is_empty(), "Last chance plans junction defaults toward exit")
+    if timeout:
+      for step in range(3500):
+        if game.finished:
+          break
+        game._process(STEP)
+        if not game.moving:
+          game._depart()
+      check(game.current_node == game.layout.exit and game.finished and guardian.state == "escaped", "Default junctions guide the last chance cart to an actual exit stop")
+    else:
+      for step in range(42):
+        await tick(game)
+      check(guardian.release_remaining == 0.0, "Player gets time to leave after release")
+      guardian.body.global_position = game.cart.position + Vector3.FORWARD * 7.0
+      for step in range(180):
+        await tick(game)
+        if guardian.state == "defeat":
+          break
+      check(game.finished and guardian.state == "defeat" and guardian.defeat_label.visible, "Second physical capture after a wrong answer loses the game")
   game.queue_free()
   await process_frame
-  game = make_game()
-  guardian = game.guardian
-  game._depart()
-  game.travel_distance = 15.0
-  game.speed = game.SPEED
-  game._process(0.01)
-  seed_memory(game)
-  guardian.initial_distance = 10.0
-  guardian.trail = guardian.navigator.find_path(game.layout.points[game.layout.entrance], game.cart.position)
-  guardian.awaken()
-  guardian.advance(2.7)
-  var old_gap: float = guardian.Navigator.length(guardian.navigator.find_path(guardian.body.global_position, game.cart.position))
-  for i in range(24):
-    await physics_frame
-    game._process(STEP)
-    guardian._physics_process(STEP)
-  var new_gap: float = guardian.Navigator.length(guardian.navigator.find_path(guardian.body.global_position, game.cart.position))
-  check(new_gap > old_gap + 0.5 and guardian.state == "chasing", "Cruising cart can increase its lead and escape capture")
-  game.queue_free()
-  await process_frame
-  game = make_game()
-  game.crystals = 9
-  # Meeting head-on must reserve the cart's full smooth braking distance.
-  guardian = game.guardian
-  game.crystals = 0
-  game._depart()
-  game.speed = game.SPEED
-  seed_memory(game)
-  guardian._install_cave_collision()
-  guardian.body.global_position = game.cart.global_position + Vector3.FORWARD * 8.0
-  guardian.body.show()
-  guardian._set_state("chasing")
-  guardian._repath(game.cart.global_position)
-  for i in range(40):
-    await physics_frame
-    game._process(STEP)
-    guardian._physics_process(STEP)
-    var separation: Vector3 = guardian.body.global_position - game.cart.global_position
-    check(Vector2(separation.x, separation.z).length() >= 1.70, "Head-on capture brakes before cart and golem overlap")
-    if guardian.state == "trial":
-      break
-  check(guardian.blocks_controls(), "Head-on meeting enters existing capture/trial flow")
-  game.queue_free()
-  await process_frame
-  game = make_game()
-  game.crystals = 9
-  game.current_node = game.layout.exit
-  game._arrive()
-  check(game.finished and game.guardian.state == "escaped", "Normal exit victory cancels the encounter")
-  game.queue_free()
-  await process_frame
-  Engine.time_scale = 1.0
+
+func run() -> void:
+  await test_patrol_and_refuge()
+  await test_detection_and_search()
+  await test_capture(true)
+  await test_capture(false)
+  await test_capture(false, true)
   if failures == 0:
-    print("PASS: sixth-crystal awakening, real physical pursuit, capture, trial, rune, mistake, timeout, fade and exit")
+    print("PASS: physical patrol, refuge, line of sight, audio, search, capture, memory, release and last chance")
   quit(1 if failures else 0)

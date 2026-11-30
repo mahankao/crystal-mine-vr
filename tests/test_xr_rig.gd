@@ -15,7 +15,24 @@ func _initialize() -> void:
 func run() -> void:
 	var map := load("res://openxr_action_map.tres") as OpenXRActionMap
 	check(map != null, "Action map loads")
-	check(map.find_interaction_profile("/interaction_profiles/oculus/touch_controller") != null, "Touch controller bindings exist")
+	var profile := map.find_interaction_profile("/interaction_profiles/oculus/touch_controller")
+	check(profile != null, "Touch controller bindings exist")
+	var bound_actions := {}
+	for binding in profile.bindings:
+		bound_actions[binding.binding_path] = binding.action.resource_name
+	for hand in ["left", "right"]:
+		var prefix := "/user/hand/%s/input/" % hand
+		var face_buttons := ["x", "y"] if hand == "left" else ["a", "b"]
+		var expected := {
+			"thumbstick": "primary",
+			"thumbstick/click": "route_straight",
+			"trigger/value": "trigger_click",
+			"squeeze/value": "grip_click",
+			face_buttons[0] + "/click": "ax_button",
+			face_buttons[1] + "/click": "by_button",
+		}
+		for path in expected:
+			check(bound_actions.get(prefix + path) == expected[path], "Touch binding: " + prefix + path)
 	var world := Node3D.new()
 	root.add_child(world)
 	var rig = load("res://scenes/XRRig.tscn").instantiate()
@@ -27,6 +44,15 @@ func run() -> void:
 	check(rig.has_method("_handle_stick"), "Controller stick handling is available")
 	if rig.has_signal("speed_adjust_requested") and rig.has_method("_handle_stick"):
 		_test_stick_controls(rig)
+	rig.head.rotation = Vector3(0.24, -0.5, 0.1)
+	var local_head: Transform3D = rig.head.transform
+	var world_heading: Basis = rig.head.global_basis
+	world.rotation.y = PI * 0.5
+	rig._process(0.016)
+	check(rig.head.transform.is_equal_approx(local_head) and rig.head.global_basis.is_equal_approx(world_heading), "Vehicle yaw compensation leaves tracked head pose and heading independent")
+	world.rotation.y = 0.0
+	rig._process(0.016)
+	rig.head.transform = Transform3D.IDENTITY
 	var target := Node3D.new()
 	target.set_meta("guardian_choice", 3)
 	world.add_child(target)
@@ -101,5 +127,7 @@ func _test_stick_controls(rig) -> void:
 	rig.active = true
 	rig._on_button_pressed("ax_button", rig.left_hand)
 	rig._on_button_pressed("by_button", rig.right_hand)
+	rig._on_button_pressed("route_straight", rig.right_hand)
+	check(route_steps == [1, -1, 0], "Touch thumbstick click explicitly selects straight")
 	rig.active = false
 	check(buttons == ["depart", "mine"], "A/X still departs or resumes and B/Y still mines")

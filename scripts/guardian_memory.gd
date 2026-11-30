@@ -23,12 +23,13 @@ func start_trial(available: Array, seed_value := -1) -> void:
   current_round = 0
   time_remaining = 30.0
   completed = false
-  failed = history.size() < 3 or palette.size() < 5
+  current_options.clear()
+  failed = history.is_empty() or palette.size() < 5
   if failed:
     return
   var pool: Array = range(history.size())
   _shuffle(pool)
-  for i in range(3):
+  for i in range(mini(3, pool.size())):
     question_indices.append(pool[i])
   _make_options()
 
@@ -48,7 +49,7 @@ func answer(index: int) -> bool:
     failed = true
     return false
   current_round += 1
-  completed = current_round == 3
+  completed = current_round == question_indices.size()
   if not completed:
     _make_options()
   return true
