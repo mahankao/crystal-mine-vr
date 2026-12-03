@@ -33,8 +33,11 @@ var early_completed := false
 var final_unlocked := false
 var final_trial := false
 var final_resolved := false
-var grace_duration := 15.0
+var grace_duration := 30.0
 var grant_grace := false
+var retreat_origin := Vector3.ZERO
+var retreat_player := Vector3.ZERO
+var retreat_direction := Vector3.ZERO
 var route_destination := Vector3.ZERO
 var watched_waypoint := Vector3.INF
 var best_waypoint_distance := INF
@@ -79,7 +82,7 @@ var head_guard: AnimatableBody3D
 
 func configure(owner_game: Node3D) -> void:
   game = owner_game
-  grace_duration = maxf(0.0, float(ProjectSettings.get_setting("gameplay/final_grace_seconds", 15.0)))
+  grace_duration = maxf(30.0, float(ProjectSettings.get_setting("gameplay/final_grace_seconds", 30.0)))
   navigator.configure(game.layout)
   body = CharacterBody3D.new()
   body.name = "GuardianBody"
@@ -276,21 +279,71 @@ func _retreat() -> void:
 
 func _finish_retreat() -> void:
   if final_resolved:
-    release_remaining = grace_duration if grant_grace else 0.0
-    _set_state("grace" if release_remaining > 0.0 else "final_chase")
+    _start_final_chase()
     if not game.moving and game.current_node == game.layout.exit:
       game._arrive()
-      if game.finished:
-        return
-    if state == "final_chase":
-      _start_final_chase()
-    else:
-      game._set_status("Путь свободен. У вас %.0f с, чтобы разогнать вагонетку." % release_remaining)
   else:
     _return_to_patrol()
     game._set_status("Хранитель ушёл. Продолжайте добычу.")
 
+func _start_safe_retreat() -> void:
+  retreat_origin = body.global_position
+  retreat_player = game.cart.global_position
+  retreat_direction = game.get_view_camera().global_basis.z
+  retreat_direction.y = 0.0
+  if retreat_direction.is_zero_approx():
+    retreat_direction = game.cart.global_basis.z
+  retreat_direction = retreat_direction.normalized()
+  var best := -INF
+  chase_path.clear()
+  path_index = 0
+  for id in patrol_neighbors:
+    var path: PackedVector3Array = navigator.find_path(game.to_local(retreat_origin), game.to_local(_station_position(id)))
+    var candidate := PackedVector3Array()
+    var previous := retreat_origin
+    for point in path:
+      var waypoint: Vector3 = game.to_global(point)
+      if candidate.is_empty() and waypoint.distance_to(retreat_origin) < 0.65:
+        continue
+      if not _safe_retreat_step(previous, waypoint, retreat_player):
+        break
+      candidate.append(waypoint)
+      previous = waypoint
+      var offset := waypoint - retreat_origin
+      var progress := offset.dot(retreat_direction)
+      var first_step := (candidate[0] - retreat_origin).dot(retreat_direction)
+      # Prefer an outward route that immediately heads opposite the view.
+      # A closed corridor can leave only an outward route on the other side.
+      var score := (100.0 if progress > 0.0 else 0.0) + (20.0 if first_step >= 0.0 else 0.0) + progress
+      if score > best:
+        best = score
+        chase_path = candidate.duplicate()
+      if offset.length() >= RETREAT_CLEARANCE * 2.0:
+        break
+  path_finished = chase_path.is_empty()
+  golem.play_state("idle" if path_finished else "walk")
+  release_remaining = grace_duration
+  _set_state("grace")
+  game._set_status("Путь свободен. У вас %.0f с защиты." % release_remaining)
+  if not game.moving and game.current_node == game.layout.exit:
+    game._arrive()
+
+func _safe_retreat_step(from: Vector3, to: Vector3, player: Vector3) -> bool:
+  var offset := from - player
+  var step := to - from
+  offset.y = 0.0
+  step.y = 0.0
+  return offset.dot(step) >= -0.001
+
+func _stop_safe_retreat() -> void:
+  chase_path.clear()
+  path_finished = true
+  golem.set_footsteps_enabled(false)
+  golem.play_state("idle")
+
 func _start_final_chase() -> void:
+  if grant_grace:
+    return
   _set_state("final_chase")
   golem.set_chasing(true)
   _repath(game.cart.global_position)
@@ -311,7 +364,8 @@ func advance(delta: float) -> void:
   if state == "grace":
     release_remaining = maxf(0.0, release_remaining - delta)
     if release_remaining <= 0.0:
-      _start_final_chase()
+      _stop_safe_retreat()
+      _set_state("released")
   elif state == "trial":
     if transferring:
       transfer_clock -= delta
@@ -335,7 +389,7 @@ func advance(delta: float) -> void:
       vr_defeat.show()
 
 func _physics_process(delta: float) -> void:
-  if game == null or get_tree().paused or state in ["inactive", "escaped", "defeat"]:
+  if game == null or get_tree().paused or state in ["inactive", "escaped", "defeat", "released"]:
     return
   player_guard.global_position = game.cart.global_position
   head_guard.global_position = game.get_view_camera().global_position
@@ -380,6 +434,11 @@ func _physics_process(delta: float) -> void:
   elif state == "approaching" and _motion_near_player(old, old + desired * delta, 1.75):
     blocked_by_player = true
     desired = Vector3.ZERO
+  if state == "grace" and not path_finished:
+    var next_position := old + desired * delta
+    if not _safe_retreat_step(old, next_position, retreat_player) or not _safe_retreat_step(old, next_position, game.cart.global_position):
+      desired = Vector3.ZERO
+      _stop_safe_retreat()
   if navigating and not desired.is_zero_approx() and blocked_clock > 0.25 and state != "grace":
     desired = _steer(desired, delta)
   body.velocity = Vector3(desired.x, body.velocity.y - 9.8 * delta, desired.z)
@@ -387,6 +446,8 @@ func _physics_process(delta: float) -> void:
   var displacement := body.global_position - old
   var travelled := Vector2(displacement.x, displacement.z).length()
   golem.set_footsteps_enabled(travelled > 0.001 and navigating)
+  if state == "grace" and (path_finished or (not desired.is_zero_approx() and travelled < 0.001)):
+    _stop_safe_retreat()
   if navigating and state not in ["approaching", "grace"]:
     _recover_if_stalled(delta)
   if state == "retreating" and body.global_position.distance_to(game.cart.global_position) >= RETREAT_CLEARANCE:
@@ -565,7 +626,7 @@ func _repath(destination: Vector3, obstruction := Vector3.INF) -> void:
   path_finished = chase_path.is_empty()
 
 func capture() -> void:
-  if state not in ["chasing", "final_chase"] or _passive():
+  if grant_grace or state not in ["chasing", "final_chase"] or _passive():
     return
   if not final_resolved:
     final_trial = final_unlocked
@@ -610,6 +671,8 @@ func _viewer_front_position() -> Vector3:
   return game.cart.global_position + forward * 0.8
 
 func begin_trial() -> void:
+  if grant_grace:
+    return
   golem.set_chasing(false)
   golem.play_state("trial")
   var palette: Array = []
@@ -706,7 +769,7 @@ func submit_answer(index: int) -> void:
     game.xr_rig.set_trial_targets()
   transferring = true
   transfer_clock = 0.55
-  if is_instance_valid(offered):
+  if not (final_trial and memory.completed):
     create_tween().tween_property(offered, "global_position", offering.global_position, 0.45)
   if is_instance_valid(delivery_zone):
     delivery_zone.material_override = game._mat(Color("83ed9b"), 0.15, true)
@@ -721,11 +784,14 @@ func submit_answer(index: int) -> void:
     reward()
 
 func reward() -> void:
-  _set_state("reward")
-  game._set_status("Ответы верны. Хранитель отпускает вас.")
+  if grant_grace:
+    _release_player()
+  else:
+    _set_state("reward")
+    game._set_status("Ответы верны. Хранитель отпускает вас.")
 
 func fail(reason: String) -> void:
-  if state != "trial":
+  if state != "trial" or memory.completed or grant_grace:
     return
   if final_trial:
     final_resolved = true
@@ -742,12 +808,17 @@ func _release_player() -> void:
   last_seen = game.cart.global_position
   if final_resolved:
     game._plan_escape()
-  _retreat()
-  if game.moving:
-    game.requested_speed = 0.0
+  if grant_grace:
+    golem.stop_sounds()
+    golem.set_chasing(false)
+    _start_safe_retreat()
+  else:
+    _retreat()
+    if game.moving:
+      game.requested_speed = 0.0
 
 func _defeat(reason: String) -> void:
-  if state != "braking" or not final_resolved:
+  if grant_grace or state != "braking" or not final_resolved:
     return
   _clear_choices()
   tension.stop()

@@ -17,7 +17,9 @@ func _run() -> void:
   await physics_frame
   var rig = game.xr_rig
   var controls = game.cart_controls
-  game._mine()
+  for strike in range(3):
+    game._mine()
+    game.pick_tween.custom_step(0.5)
   check(game.crystals == 1, "Entrance crystal is mined")
   check(controls.grips.size() == 2, "Cart has exactly two functional levers")
   var drive: Vector3 = controls.grips[0].global_position

@@ -57,4 +57,4 @@ shaders/enabled=true
 [gameplay]
 
 crystal_goal=5
-final_grace_seconds=15.0
+final_grace_seconds=30.0

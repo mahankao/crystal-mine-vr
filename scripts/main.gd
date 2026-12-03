@@ -13,11 +13,15 @@ const TURN_SPEED := 1.8
 const CART_HALF_EXTENTS := Vector3(0.88, 1.0, 1.16)
 const CART_SWEEP_CENTER := Vector3.UP * 1.20
 const ORE_SCALE := 0.34
+const ORE_RADIUS := 0.42
+const ORE_HEIGHT := 1.35
+const STRIKES_TO_BREAK := 3
+const PICK_REST := Vector3(0.56, -0.35, -0.9)
+const PICK_REST_ROTATION := Vector3(-25, -15, -25)
 
 @export_group("VR Mining")
 @export_range(0.10, 2.0) var strike_speed := 0.40
 @export_range(0.015, 0.12) var pick_head_radius := 0.055
-@export_range(2, 3) var strikes_to_break := 3
 @export_range(0.10, 0.45) var strike_interval := 0.20
 @export_group("VR Levers")
 @export_range(0.08, 0.30) var lever_grab_radius := 0.19
@@ -32,7 +36,8 @@ var intro_open := false
 var previous_pick_tips := PackedVector3Array()
 var pick_tips: Array[Marker3D] = []
 var ore_damage := {}
-var loose_crystals := {}
+var pick_head_in_ore := false
+var ore_planes: Array[Plane] = []
 var impact_audio: AudioStreamPlayer3D
 var gaze_candidate := -1
 var gaze_clock := 0.0
@@ -130,6 +135,8 @@ func _ready() -> void:
   marker.material_override = _mat(Color("f8c47c"), 0.1, true)
   add_child(marker)
   _make_xr_rig()
+  if xr_active:
+    _place_reachable_ore()
   guardian = $GuardianEncounter
   guardian.configure(self)
   _arrive()
@@ -451,8 +458,7 @@ func _arrive() -> void:
   cart.position = layout.points[current_node]
   previous_pick_tips.clear()
   _clear_gaze()
-  if xr_active and xr_rig.physical_interactions:
-    _place_reachable_ore()
+  pick_head_in_ore = false
   visited[current_node] = true
   var choices := _options()
   selected_index = 0
@@ -475,15 +481,11 @@ func _arrive() -> void:
     else:
       _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (crystal_goal - crystals))
   elif current_node in layout.ore:
-    var mine := "ударьте киркой" if xr_active else "E / Пробел"
+    var mine := "кирка / B / Y" if xr_active else "E / Пробел"
     var depart := "рычаг «Ход»" if xr_active else "W"
     if remaining[current_node] > 0:
-      if xr_active and loose_crystals.has(current_node):
-        _set_status("Возьмите осколок")
-      elif xr_active:
-        _set_status("%s · %s" % [layout.ore[current_node][0], mine])
-      else:
-        _set_status("%s · %s — добыть · %s — ехать" % [layout.ore[current_node][0], mine, depart])
+      _set_status("%s · %d / %d удара · %s — ударить · %s — ехать" % [
+        layout.ore[current_node][0], ore_damage.get(current_node, 0), STRIKES_TO_BREAK, mine, depart])
     else:
       _set_status("Кристалл собран · %s — ехать" % depart)
   else:
@@ -501,26 +503,55 @@ func _update_marker() -> void:
   marker.rotation.y = atan2(-direction.x, -direction.z)
 
 func _mine() -> void:
-  if moving or finished or guardian.blocks_controls():
+  if not _can_mine():
     return
-  if current_node not in layout.ore:
-    _set_status("Здесь нет залежи. Ищите боковые забои с цветными отблесками.")
+  var crystal := _active_crystal()
+  if crystal == null:
+    _set_status("Здесь нет доступного кристалла. " + _ride_controls())
     return
-  if remaining[current_node] <= 0:
-    _set_status("Этот кристалл уже собран. " + _ride_controls())
+  if pick_tween and pick_tween.is_running():
     return
+  # The keyboard swing is aimed at the active deposit. Resolve the hit when
+  # the visible head reaches it, and cancel it if the cart has left.
+  var head := pick_tips[3]
+  var contact := crystal.to_global(Vector3.UP * ORE_HEIGHT * 0.69)
+  var start := head.global_position
+  var impact_position := pickaxe.position + camera.to_local(contact) - camera.to_local(start)
+  pick_tween = create_tween().set_trans(Tween.TRANS_SINE)
+  pick_tween.tween_property(pickaxe, "position", impact_position, 0.14)
+  pick_tween.tween_callback(func():
+    if _can_mine() and crystal == _active_crystal() and _ore_contact(crystal, start, head.global_position, 0.0):
+      _hit_ore(crystal)
+  )
+  pick_tween.tween_property(pickaxe, "position", PICK_REST, 0.25)
+
+func _can_mine() -> bool:
+  return not get_tree().paused and not moving and not finished and not guardian.blocks_controls()
+
+func _active_crystal() -> Node3D:
+  var count: int = remaining.get(current_node, 0)
+  return ore_nodes[current_node].get_child(count - 1) if count > 0 else null
+
+func _hit_ore(crystal: Node3D) -> void:
+  var damage: int = ore_damage.get(current_node, 0) + 1
+  if is_instance_valid(impact_audio):
+    impact_audio.global_position = crystal.global_position
+    impact_audio.pitch_scale = 1.0 + damage * 0.12
+    impact_audio.play()
+    var controller: XRController3D = xr_rig.get_tool_hand()
+    if controller.get_is_active():
+      controller.trigger_haptic_pulse("haptic", 0.0, 0.55, 0.075, 0.0)
+  if damage < STRIKES_TO_BREAK:
+    ore_damage[current_node] = damage
+    var mesh: MeshInstance3D = crystal.get_child(0)
+    mesh.material_override.emission_energy_multiplier = 0.25 + damage * 0.65
+    _set_status("%s · %d / %d удара" % [layout.ore[current_node][0], damage, STRIKES_TO_BREAK])
+    return
+  ore_damage.erase(current_node)
+  crystal.hide()
   remaining[current_node] -= 1
   crystals += 1
   guardian.record_crystal(current_node)
-  var deposit: Node3D = ore_nodes[current_node]
-  deposit.get_child(remaining[current_node]).visible = false
-  if not xr_active:
-    if pick_tween and pick_tween.is_running():
-      pick_tween.kill()
-    pickaxe.rotation_degrees = Vector3(-25, -15, -25)
-    pick_tween = create_tween()
-    pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
-    pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
   if current_node == layout.entrance:
     _set_status("Первый кристалл собран. Цель: %d кристаллов. %s" % [crystal_goal, _ride_controls()])
     return
@@ -562,7 +593,7 @@ func _make_ore() -> void:
       crystal.name = "Crystal_%d" % i
       crystal.position = Vector3(0, 0.9, 0)
       deposit.add_child(crystal)
-      _crystal_mesh(crystal, Vector3.ZERO, 0.42, 1.35, color)
+      _crystal_mesh(crystal, Vector3.ZERO, ORE_RADIUS, ORE_HEIGHT, color, ore_planes.is_empty())
     var light := OmniLight3D.new()
     light.name = "OreLight_%d" % id
     light.position = deposit.position + Vector3.UP * 1.4 - into_wall
@@ -696,7 +727,7 @@ func _update_ui() -> void:
   if guardian.state == "grace":
     info.text = "Побег · защита ещё %.0f с · %s" % [ceilf(guardian.release_remaining), _ride_controls()]
   if guardian.final_resolved and not finished and not guardian.blocks_controls():
-    info.text += "   Последний шанс · к выходу"
+    info.text += "   Путь к выходу открыт" if guardian.grant_grace else "   Последний шанс · к выходу"
   if xr_active:
     xr_menu.set_finished(finished and guardian.state in ["defeat", "escaped"])
     xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
@@ -742,21 +773,15 @@ func _make_xr_rig() -> void:
   xr_rig.speed_adjust_requested.connect(_adjust_speed)
   xr_rig.mine_requested.connect(_xr_mine)
   xr_rig.choice_requested.connect(func(index: int): guardian.submit_answer(index))
-  xr_rig.pickup_requested.connect(_pick_up_ore)
   if xr_active:
     xr_rig.physical_interactions = true
     $DesktopHUD.hide()
     pickaxe.reparent(xr_rig.get_tool_hand(), false)
-    pickaxe.position = Vector3(0, -0.05, -0.08)
+    pickaxe.position = Vector3(0, -0.05, -0.18)
     pickaxe.rotation_degrees = Vector3(-20, 0, 0)
     var model := pickaxe.get_node("CreativeTrioPickaxe") as Node3D
     model.scale = Vector3.ONE * 0.42
     model.position.y = 0.35
-    for x in [-0.24, 0.0, 0.24]:
-      var tip := Marker3D.new()
-      pickaxe.add_child(tip)
-      tip.position = Vector3(x, 0.43, 0)
-      pick_tips.append(tip)
     impact_audio = AudioStreamPlayer3D.new()
     cart.add_child(impact_audio)
     impact_audio.stream = _make_impact_sound()
@@ -782,8 +807,17 @@ func _xr_depart() -> void:
     _depart()
 
 func _xr_mine() -> void:
-  if not moving and not finished and not guardian.blocks_controls():
-    _mine()
+  if not _can_mine():
+    return
+  var crystal := _active_crystal()
+  if crystal == null or not xr_rig.can_swing():
+    return
+  var hand: XRController3D = xr_rig.right_hand
+  var origin := hand.global_position
+  var target := origin - hand.global_basis.z * 1.15
+  if _ore_contact(crystal, origin, target, 0.0) and _accept_xr_strike():
+    pick_head_in_ore = true
+    _hit_ore(crystal)
 
 func _set_status(message: String) -> void:
   if status:
@@ -829,9 +863,9 @@ func _make_cart() -> void:
   cart.add_child(camera)
   pickaxe = Node3D.new()
   pickaxe.name = "Pickaxe"
-  pickaxe.position = Vector3(0.56, -0.35, -0.9)
+  pickaxe.position = PICK_REST
   pickaxe.scale = Vector3.ONE * 0.72
-  pickaxe.rotation_degrees = Vector3(-25, -15, -25)
+  pickaxe.rotation_degrees = PICK_REST_ROTATION
   camera.add_child(pickaxe)
   var model: Node3D = PICKAXE_MODEL.instantiate()
   model.name = "CreativeTrioPickaxe"
@@ -841,6 +875,13 @@ func _make_cart() -> void:
   model.scale = Vector3.ONE * 0.55
   model.position.y = 0.46
   pickaxe.add_child(model)
+  # Head samples use the GLB model coordinates, so grip and model adjustments
+  # move both the visible blade and its swept contact points together.
+  for x in [-0.60, -0.40, -0.20, 0.0, 0.20, 0.40, 0.60]:
+    var tip := Marker3D.new()
+    tip.position = Vector3(x, 0.0, -0.18)
+    model.add_child(tip)
+    pick_tips.append(tip)
   lamp = OmniLight3D.new()
   lamp.position = Vector3(0, 1.9, -0.4)
   lamp.light_color = Color("e9e2cd")
@@ -848,7 +889,7 @@ func _make_cart() -> void:
   lamp.omni_range = 16
   cart.add_child(lamp)
 
-func _crystal_mesh(parent: Node3D, at: Vector3, radius: float, height: float, color: Color) -> void:
+func _crystal_mesh(parent: Node3D, at: Vector3, radius: float, height: float, color: Color, store_planes := false) -> void:
   var surface := SurfaceTool.new()
   surface.begin(Mesh.PRIMITIVE_TRIANGLES)
   var sides := 6
@@ -861,6 +902,11 @@ func _crystal_mesh(parent: Node3D, at: Vector3, radius: float, height: float, co
     var va := middle + Vector3(cos(a) * radius, 0, sin(a) * radius)
     var vb := middle + Vector3(cos(b) * radius, 0, sin(b) * radius)
     for tri in [[bottom, vb, va], [va, vb, top]]:
+      if store_planes:
+        var plane := Plane(tri[0], tri[1], tri[2])
+        if plane.is_point_over(middle):
+          plane = -plane
+        ore_planes.append(plane)
       for v in tri:
         surface.set_color(Color.WHITE if j % 3 == 0 else Color("dddddd") if j % 3 == 1 else Color("eeeeee"))
         surface.add_vertex(v)
@@ -977,101 +1023,81 @@ func _reverse_route() -> void:
   _clear_gaze()
 
 func _physics_process(delta: float) -> void:
-  if not xr_active or pick_tips.is_empty():
+  if not xr_active:
     return
-  if moving or finished or guardian.blocks_controls() or not xr_rig.can_swing() or remaining.get(current_node, 0) <= 0:
+  var crystal := _active_crystal()
+  if not _can_mine() or crystal == null or not xr_rig.can_swing():
     previous_pick_tips.clear()
     return
   var tips := PackedVector3Array()
+  var touching := false
   var struck := false
   for i in range(pick_tips.size()):
     var world_tip := pick_tips[i].global_position
     tips.append(cart.to_local(world_tip))
-    if not struck and i < previous_pick_tips.size():
+    touching = touching or _ore_contact(crystal, world_tip, world_tip, pick_head_radius)
+    if not pick_head_in_ore and not struck and i < previous_pick_tips.size():
       struck = _strike_ore(cart.to_global(previous_pick_tips[i]), world_tip, delta)
+  if struck or touching:
+    pick_head_in_ore = true
+  else:
+    # Rearm only after the entire head has cleared the crystal for a tick.
+    pick_head_in_ore = false
   previous_pick_tips = tips
 
 func _place_reachable_ore() -> void:
-  var deposit: Node3D = ore_nodes.get(current_node)
-  if not is_instance_valid(deposit) or remaining[current_node] <= 0:
-    return
-  deposit.global_basis = cart.global_basis
-  deposit.global_position = cart.to_global(Vector3(0.58, 0.91, 0.12))
-  for i in range(int(layout.ore[current_node][1])):
-    var crystal: Node3D = deposit.get_child(i)
-    crystal.position = Vector3.ZERO
-    crystal.scale = Vector3.ONE * ORE_SCALE
+  for id in ore_nodes:
+    var deposit: Node3D = ore_nodes[id]
+    var yaw := 0.0
+    if id != layout.entrance:
+      var route := _route_between(neighbors[id][0], id)
+      yaw = _track_yaw(route[-1] - route[-2])
+    deposit.rotation.y = yaw
+    deposit.position = layout.points[id] + Basis(Vector3.UP, yaw) * Vector3(0.58, 0.91, 0.12)
+    for crystal in deposit.get_children():
+      crystal.position = Vector3.ZERO
+      crystal.scale = Vector3.ONE * ORE_SCALE
 
 func _strike_ore(from: Vector3, to: Vector3, delta: float) -> bool:
-  if get_tree().paused or moving or finished or guardian.blocks_controls() or delta <= 0.0:
-    return false
-  if remaining.get(current_node, 0) <= 0 or loose_crystals.has(current_node):
+  if not _can_mine() or delta <= 0.0:
     return false
   var distance := from.distance_to(to)
   if distance < strike_speed * delta or distance > 0.65:
     return false
-  var crystal: Node3D = ore_nodes[current_node].get_child(remaining[current_node] - 1)
-  var padding := pick_head_radius / crystal.global_basis.get_scale().x
-  var volume := AABB(Vector3(-0.42, 0.04, -0.42), Vector3(0.84, 1.31, 0.84)).grow(padding)
-  var local_from := crystal.to_local(from)
-  var local_to := crystal.to_local(to)
-  if volume.has_point(local_from) or volume.intersects_segment(local_from, local_to) == null:
+  var crystal := _active_crystal()
+  if crystal == null or _ore_contact(crystal, from, from, pick_head_radius):
     return false
+  if not _ore_contact(crystal, from, to, pick_head_radius) or not _accept_xr_strike():
+    return false
+  _hit_ore(crystal)
+  return true
+
+func _accept_xr_strike() -> bool:
   var now := Time.get_ticks_usec()
   if last_strike_usec > 0 and now - last_strike_usec < strike_interval * 1000000.0:
     return false
   last_strike_usec = now
-  var damage: int = ore_damage.get(current_node, 0) + 1
-  ore_damage[current_node] = damage
-  if is_instance_valid(impact_audio):
-    impact_audio.global_position = crystal.global_position
-    impact_audio.pitch_scale = 1.0 + damage * 0.12
-    impact_audio.play()
-    var controller: XRController3D = xr_rig.get_tool_hand()
-    if controller.get_is_active():
-      controller.trigger_haptic_pulse("haptic", 0.0, 0.55, 0.075, 0.0)
-  if damage >= strikes_to_break:
-    crystal.hide()
-    var shard := Node3D.new()
-    ore_nodes[current_node].add_child(shard)
-    shard.position = Vector3(0, 0.15, 0)
-    _crystal_mesh(shard, Vector3.ZERO, 0.075, 0.20, layout.ore[current_node][2])
-    loose_crystals[current_node] = shard
-    _set_status("Возьмите осколок")
-  else:
-    _show_ore_damage(crystal, damage)
   return true
 
-func _show_ore_damage(crystal: Node3D, damage: int) -> void:
-  var cracks := ImmediateMesh.new()
-  cracks.surface_begin(Mesh.PRIMITIVE_LINES, _mat(Color("fff1d2"), 0.0, true))
-  for i in range(6):
-    var angle := TAU * float(i) / 6.0
-    var next_angle := angle + TAU / 6.0
-    var y := 0.38 + damage * 0.19
-    var a := Vector3(cos(angle) * 0.42, y, sin(angle) * 0.42)
-    var b := Vector3(cos(next_angle) * 0.42, y, sin(next_angle) * 0.42)
-    var middle := (a + b) * 0.5 + Vector3.UP * (0.12 if i % 2 == 0 else -0.08)
-    cracks.surface_add_vertex(a)
-    cracks.surface_add_vertex(middle)
-    cracks.surface_add_vertex(middle)
-    cracks.surface_add_vertex(b)
-  cracks.surface_end()
-  var marks := MeshInstance3D.new()
-  marks.mesh = cracks
-  crystal.add_child(marks)
-  crystal.get_child(0).material_override.emission_energy_multiplier = 1.0 + damage * 0.4
-
-func _pick_up_ore(at: Vector3) -> void:
-  if moving or guardian.blocks_controls() or get_tree().paused:
-    return
-  var shard: Node3D = loose_crystals.get(current_node)
-  if not is_instance_valid(shard) or at.distance_to(shard.to_global(Vector3.UP * 0.10)) > 0.20:
-    return
-  loose_crystals.erase(current_node)
-  ore_damage.erase(current_node)
-  shard.queue_free()
-  _mine()
+func _ore_contact(crystal: Node3D, from: Vector3, to: Vector3, radius: float) -> bool:
+  # Clip the swept head segment against the same facets used by the crystal mesh.
+  var start := crystal.to_local(from)
+  var end := crystal.to_local(to)
+  var padding := radius / crystal.global_basis.get_scale().x
+  var entry := 0.0
+  var exit := 1.0
+  for plane in ore_planes:
+    var start_distance := plane.distance_to(start) - padding
+    var end_distance := plane.distance_to(end) - padding
+    if start_distance > 0.0 and end_distance > 0.0:
+      return false
+    if start_distance > 0.0:
+      entry = maxf(entry, start_distance / (start_distance - end_distance))
+    elif end_distance > 0.0:
+      exit = minf(exit, start_distance / (start_distance - end_distance))
+    if entry > exit:
+      return false
+  return true
 
 func _make_impact_sound() -> AudioStreamWAV:
   var sound := AudioStreamWAV.new()

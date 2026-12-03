@@ -10,6 +10,40 @@ func check(condition: bool, message: String) -> void:
 func _initialize() -> void:
   call_deferred("_run")
 
+func test_tracked_mining(game: Node3D) -> void:
+  var rig: XROrigin3D = game.xr_rig
+  var tracker := XRControllerTracker.new()
+  tracker.name = &"right_hand"
+  XRServer.add_tracker(tracker)
+  var grip: XRController3D = rig.get_tool_hand()
+  game.pickaxe.reparent(grip, false)
+  var crystal: Node3D = game.ore_nodes[game.layout.entrance].get_child(0)
+  var center := crystal.to_global(Vector3.UP * 0.75)
+  var head: Marker3D = game.pick_tips[3]
+  var head_offset := grip.to_local(head.global_position)
+  for height in [0.35, 0.02, 0.01, 0.0]:
+    var hand_position := rig.to_local(center + Vector3.UP * float(height)) - head_offset
+    tracker.set_pose(&"default", Transform3D(Basis.IDENTITY, hand_position), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+    await process_frame
+    game._physics_process(0.016)
+  check(game.ore_damage.get(game.layout.entrance, 0) == 1, "Tracked blade counts a sweep once across several contact frames")
+  rig.active = true
+  rig.right_hand.global_position = center + Vector3.BACK * 0.4
+  rig.right_hand.look_at(center)
+  game.last_strike_usec = 0
+  rig._on_button_pressed("by_button", rig.right_hand)
+  check(game.ore_damage.get(game.layout.entrance, 0) == 2, "Aimed fallback uses the same strike count")
+  game.last_strike_usec = 0
+  rig.right_hand.rotate_y(PI * 0.5)
+  rig._on_button_pressed("by_button", rig.right_hand)
+  check(game.crystals == 0, "Aimed fallback misses when pointed away")
+  rig.right_hand.look_at(center)
+  rig._on_button_pressed("by_button", rig.right_hand)
+  check(game.crystals == 1 and not crystal.visible and game.guardian.memory.history.size() == 1, "The third hit awards the crystal through the XR fallback signal")
+  rig.active = false
+  XRServer.remove_tracker(tracker)
+  game.last_strike_usec = 0
+
 func _run() -> void:
   var game = load("res://main.tscn").instantiate()
   root.add_child(game)
@@ -28,8 +62,13 @@ func _run() -> void:
   check(menu.click(origin, origin.direction_to(menu.buttons[2].global_position), 7.0), "Confirmation button responds to the VR ray")
   check(not paused and not game.intro_open and not menu.panel.visible, "Confirmation starts the tutorial")
   game._depart()
-  check(not game.moving, "Drive stays locked until the tutorial shard is taken")
+  check(not game.moving, "Drive stays locked until the tutorial crystal is mined")
+  game._place_reachable_ore()
+  game.set_physics_process(false)
+  await test_tracked_mining(game)
   for id in game.layout.ore:
+    if id == game.layout.entrance:
+      continue
     game.current_node = id
     game._arrive()
     var deposit: Node3D = game.ore_nodes[id]
@@ -43,23 +82,16 @@ func _run() -> void:
     var below := center - Vector3.UP * 0.23
     check(game._strike_ore(above, below, 0.017), "Swept head catches a fast hit at deposit %d" % id)
     check(not game._strike_ore(above, below, 0.017), "Impact debounce prevents duplicate hits")
-    check(crystal.visible and crystal.get_child_count() == 2, "First hit marks the intact crystal")
+    var fixed_transform := crystal.global_transform
+    check(crystal.visible and "1 / 3" in game.status.text, "First hit marks the intact crystal")
     game.last_strike_usec = 0
-    var upper_edge := crystal.to_global(Vector3.UP * 1.35) + Vector3.UP * float(game.pick_head_radius)
-    check(game._strike_ore(upper_edge + Vector3.UP * 0.0045, upper_edge - Vector3.UP * 0.0045, 0.017), "A gentle swing registers within one physics tick")
-    check(crystal.visible, "Crystal survives two strikes at default balance")
+    check(game._strike_ore(above, below, 0.017), "Second strike lands on the same crystal")
+    check(crystal.visible and crystal.global_transform == fixed_transform and game.crystals == before, "Crystal stays intact and fixed after two strikes")
     game.last_strike_usec = 0
     check(game._strike_ore(above, below, 0.02), "Third strike breaks crystal")
-    check(not crystal.visible and game.crystals == before, "Breaking ore yields a loose shard before collection")
-    var shard: Node3D = game.loose_crystals.get(id)
-    if not is_instance_valid(shard):
-      continue
-    game._pick_up_ore(shard.global_position + Vector3.RIGHT)
-    check(game.crystals == before, "A distant grasp does not collect")
-    var pickup := shard.to_global(Vector3.UP * 0.10)
-    game._pick_up_ore(pickup)
-    game._pick_up_ore(pickup)
-    check(game.crystals == before + 1 and game.remaining[id] == 0, "One natural grasp records one shard")
+    check(not crystal.visible and game.crystals == before + 1 and game.remaining[id] == 0, "Third strike immediately records one crystal")
+    check(deposit.get_child_count() == 1 and game.guardian.memory.history[-1].id == id, "No loose shard and one history entry")
+    check(not game._strike_ore(above, below, 0.02), "Depleted ore cannot count again")
     game.last_strike_usec = 0
   game.current_node = game.layout.entrance
   game._arrive()
@@ -113,6 +145,10 @@ func _run() -> void:
   var rig = game.xr_rig
   rig.right_hand.global_position = answer.to_global(Vector3.UP * 0.10)
   rig.active = true
+  var fallback_events := []
+  rig.mine_requested.connect(func(): fallback_events.append(true))
+  rig._on_button_pressed("by_button", rig.right_hand)
+  check(fallback_events.size() == 1, "B/Y still requests a mining strike in natural VR mode")
   rig._on_button_pressed("trigger_click", rig.right_hand)
   check(rig._pending_inputs.is_empty(), "Trigger does not submit a trial answer in natural mode")
   rig.active = false

@@ -6,7 +6,6 @@ signal route_step_requested(step: int)
 signal speed_adjust_requested(step: int)
 signal mine_requested
 signal choice_requested(index: int)
-signal pickup_requested(at: Vector3)
 signal select_requested(ray_origin: Vector3, ray_direction: Vector3)
 
 @export var comfort_keep_world_heading := true
@@ -194,7 +193,7 @@ func _on_button_pressed(action: String, hand: XRController3D) -> void:
 		return
 	if gameplay_paused:
 		return
-	if physical_interactions and action != "grip_click":
+	if physical_interactions and action not in ["grip_click", "by_button"]:
 		return
 	match action:
 		"ax_button":
@@ -268,8 +267,6 @@ func _grab(hand: XRController3D) -> void:
 		_held_transform = target.transform
 		_holding_hand = hand
 		_held.global_position = _held_position()
-	elif _targets.is_empty():
-		pickup_requested.emit(_grip_position(hand))
 
 func _restore_held() -> void:
 	if is_instance_valid(_held):

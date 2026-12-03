@@ -19,6 +19,11 @@ func make_game() -> Node3D:
   game.guardian.set_physics_process(false)
   return game
 
+func mine_crystal(game: Node3D) -> void:
+  for strike in range(3):
+    game._mine()
+    game.pick_tween.custom_step(0.5)
+
 func tick(game: Node3D, move_cart := false) -> void:
   await physics_frame
   if move_cart:
@@ -60,7 +65,7 @@ func test_patrol_and_refuge() -> void:
   game.current_node = deposit
   game._arrive()
   var before_mining: Vector3 = guardian.body.global_position
-  game._mine()
+  mine_crystal(game)
   check(guardian.memory.history.size() == 1 and guardian.state == "patrol" and guardian.body.global_position == before_mining, "Mining records ore without spawning or redirecting golem")
   place_cart_on_edge(game, mouth, deposit, 22)
   check(guardian._in_refuge(), "Cart on inbound siding is hidden at depth")
@@ -125,7 +130,7 @@ func test_detection_and_search() -> void:
 func test_capture(correct: bool, timeout := false) -> void:
   var game := make_game()
   var guardian: Node3D = game.guardian
-  game._mine()
+  mine_crystal(game)
   var entry: int = game.layout.entrance
   var junction: int = game.neighbors[entry][0]
   place_cart_on_edge(game, entry, junction, 42)
@@ -232,7 +237,7 @@ func test_final(pump_interval: float) -> void:
   var game := make_game()
   var guardian: Node3D = game.guardian
   check(game.crystal_goal == 5 and not guardian.early_requested and not guardian.final_unlocked and guardian.release_remaining == 0.0, "New session resets both encounters")
-  game._mine()
+  mine_crystal(game)
   guardian.early_requested = true
   guardian.early_completed = true
   game.donate_crystal(guardian.memory.history[0].name)
@@ -241,7 +246,7 @@ func test_final(pump_interval: float) -> void:
       continue
     game.current_node = id
     game._arrive()
-    game._mine()
+    mine_crystal(game)
     if game.crystals < game.crystal_goal:
       check(not guardian.final_unlocked, "Final remains locked before five retained crystals")
     else:
@@ -264,29 +269,30 @@ func test_final(pump_interval: float) -> void:
     game.queue_free()
     await process_frame
     return
+  # Face down the rails so the opposite gaze direction has a clear retreat.
+  var retreat_start: Vector3 = guardian.body.global_position
+  var camera_forward: Vector3 = game.cart.global_position - retreat_start
+  camera_forward.y = 0.0
+  game.camera.look_at(game.camera.global_position + camera_forward.normalized())
+  var opposite_view: Vector3 = game.camera.global_basis.z
   for round_index in range(3):
     var correct: Dictionary = guardian.memory.history[guardian.memory.question_indices[guardian.memory.current_round]]
     guardian.submit_answer(guardian.memory.options().find(correct))
-    guardian.advance(0.6)
-  check(guardian.state == "reward" and guardian.release_remaining == 0.0, "Reward does not consume any grace time")
-  guardian.advance(0.5)
-  check(guardian.state == "retreating" and guardian.release_remaining == 0.0, "Grace waits for the golem to clear the cart")
-  for step in range(160):
-    await tick(game, true)
-    if guardian.state == "grace":
-      break
-  check(guardian.state == "grace" and is_equal_approx(guardian.release_remaining, 15.0) and not guardian.blocks_controls(), "Full fifteen seconds with free controls after withdrawal")
-  if guardian.state != "grace":
-    game.queue_free()
-    await process_frame
-    return
+    if round_index < 2:
+      guardian.advance(0.6)
+  check(guardian.state == "grace" and guardian.release_remaining >= 30.0 and not guardian.blocks_controls(), "Last correct answer immediately grants at least 30 seconds with free controls")
+  check(guardian.body.global_position == retreat_start, "Successful answer does not teleport the guardian")
+  var retreat: PackedVector3Array = guardian.chase_path
+  check(not retreat.is_empty() and (retreat[-1] - retreat_start).dot(opposite_view) > 0.0, "Retreat follows the rails opposite the view")
+  var full_grace: float = guardian.release_remaining
   game._set_paused(true)
   guardian.advance(5.0)
-  check(is_equal_approx(guardian.release_remaining, 15.0), "Pause preserves final grace")
+  check(is_equal_approx(guardian.release_remaining, full_grace), "Pause preserves final grace")
   game._set_paused(false)
   guardian.capture()
+  guardian.fail("Synthetic failure after success")
   guardian._defeat("Synthetic attack during grace")
-  check(guardian.state == "grace" and not game.finished, "The protection rejects capture and defeat")
+  check(guardian.state == "grace" and not game.finished and game.crystals == 5, "Success preserves crystals and rejects capture, failure and defeat")
   var origin: Vector3 = game.cart.global_position
   var pump_clock := pump_interval
   for step in range(3500):
@@ -297,9 +303,12 @@ func test_final(pump_interval: float) -> void:
     await tick(game, true)
     if step == 50:
       check(game.cart.global_position.distance_to(origin) > 3.0, "Repeated lever commands accelerate the cart during grace")
-    if guardian.state == "final_chase" or game.finished:
+    if guardian.state == "released" or game.finished:
       break
-  check(guardian.state == "final_chase", "Final pursuit starts when the protection expires")
+  check(guardian.state == "released" and guardian.golem.current_state == "idle", "Protection expires into a safe idle state")
+  guardian._start_final_chase()
+  guardian.capture()
+  check(guardian.state == "released" and not game.finished, "Expired protection cannot restart the completed encounter")
   for step in range(5900):
     if game.finished:
       break

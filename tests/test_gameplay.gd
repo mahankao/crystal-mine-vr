@@ -113,12 +113,17 @@ func run() -> void:
   check("E" in game.status.text and "Пробел" in game.status.text, "First interaction is explained at spawn")
   var tutorial: Node3D = game.ore_nodes[game.layout.entrance]
   check(tutorial.get_child_count() == 1, "One tutorial crystal is visible")
+  var crystal: Node3D = tutorial.get_child(0)
+  var original_transform := crystal.global_transform
+  for strike in range(3):
+    game._mine()
+    game.pick_tween.custom_step(0.5)
+    if strike < 2:
+      check(game.crystals == 0 and crystal.visible and crystal.global_transform == original_transform, "Two desktop strikes leave ore in place")
+      check(game.guardian.memory.history.is_empty(), "Partial mining is absent from memory")
+  check(game.crystals == 1 and not crystal.visible and tutorial.get_child_count() == 1, "Third desktop strike collects immediately")
   game._mine()
-  check(game.crystals == 1 and not tutorial.get_child(0).visible, "First hit collects tutorial crystal")
-  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "HUD counts actual collected type")
-  game._mine()
-  check(game.crystals == 1, "Tutorial cannot be collected twice")
-  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "Repeated mining cannot inflate type count")
+  check(game.crystals == 1 and game._collected_counts().get("Учебный кристалл", 0) == 1, "Depleted ore is counted once")
   var pick_model: Node3D = game.pickaxe.get_node_or_null("CreativeTrioPickaxe")
   check(pick_model != null and pick_model.scene_file_path.ends_with("pickaxe.glb"), "Equipped pickaxe uses the downloaded model")
   var deposit_id: int = -1
@@ -132,8 +137,10 @@ func run() -> void:
   check(game._options().size() == 1, "Dead end permits exactly one return route")
   var deposit: Node3D = game.ore_nodes[deposit_id]
   check(deposit.get_child_count() == 1, "Side branch has one crystal, without a cluster")
-  game._mine()
-  check(game.crystals == 1 and game.remaining[deposit_id] == 0, "One hit collects the single available crystal")
+  for strike in range(3):
+    game._mine()
+    game.pick_tween.custom_step(0.5)
+  check(game.crystals == 1 and game.remaining[deposit_id] == 0, "Three hits collect the single available crystal")
   game._mine()
   check(game.crystals == 1, "Depleted deposit cannot award extra crystals")
   game._depart()
@@ -173,8 +180,7 @@ func run() -> void:
   check(not game.finished, "Five crystals without a final encounter do not open the exit")
   game.guardian.final_resolved = true
   game.guardian.grant_grace = true
-  game.guardian._set_state("retreating")
-  game.guardian._finish_retreat()
+  game.guardian._start_safe_retreat()
   check(game.finished, "Five crystals after the final encounter open the exit")
   if failures == 0:
     print("PASS: early exit, entrance, depleted ore, %d directed trips, direction labels and victory" % trips)
