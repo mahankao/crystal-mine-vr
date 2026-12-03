@@ -23,6 +23,31 @@ func run() -> void:
   var speed_key := InputEventKey.new()
   speed_key.pressed = true
   speed_key.keycode = KEY_W
+  var start_position: Vector3 = game.cart.position
+  var start_choice: int = game.selected_index
+  game._unhandled_key_input(speed_key)
+  speed_key.keycode = KEY_DOWN
+  game._unhandled_key_input(speed_key)
+  game.xr_rig.depart_requested.emit()
+  game.xr_rig.speed_adjust_requested.emit(1)
+  game.xr_rig.route_step_requested.emit(1)
+  game._xr_pump()
+  game._process(1.0)
+  check(not game.moving and game.cart.position == start_position and game.selected_index == start_choice, "All routes and drives are locked during tutorial")
+  var locked_station: int = game.layout.ore.keys()[0]
+  game.current_node = locked_station
+  game._mine()
+  check(game.crystals == 0, "A side crystal cannot bypass the tutorial")
+  game.current_node = game.layout.entrance
+  game._arrive()
+  check("E" in game.status.text and "Пробел" in game.status.text, "First interaction is explained at spawn")
+  var tutorial: Node3D = game.ore_nodes[game.layout.entrance]
+  speed_key.keycode = KEY_E
+  game._unhandled_key_input(speed_key)
+  check(game.tutorial_done and game.crystals == 1 and not tutorial.get_child(0).visible, "Tutorial mining unlocks play")
+  game.xr_rig.mine_requested.emit()
+  check(game.crystals == 1, "Tutorial cannot be collected twice")
+  speed_key.keycode = KEY_W
   game._unhandled_key_input(speed_key)
   check(game.moving, "Input Map W starts the existing route")
   speed_key.keycode = KEY_B
@@ -33,7 +58,7 @@ func run() -> void:
   check(is_equal_approx(game.requested_speed, 0.7), "Up arrow raises speed from a stop")
   speed_key.keycode = KEY_DOWN
   game._unhandled_key_input(speed_key)
-  check(game.requested_speed == 0.0, "Down arrow lowers speed")
+  check(game.requested_speed == -game.REVERSE_SPEED, "Down arrow requests limited reverse speed")
   game.xr_rig.speed_adjust_requested.emit(1)
   check(is_equal_approx(game.requested_speed, 0.7), "Touch signal reaches the same cart throttle")
   game._depart()
@@ -47,8 +72,14 @@ func run() -> void:
   check(game.moving and game.speed == 0.0 and stopped_at > 0 and stopped_at < game.travel_length, "Brake stops between stations without losing trip")
   game._process(1.0)
   check(is_equal_approx(game.travel_distance, stopped_at), "Paused cart stays still")
-  game._adjust_speed(1)
+  speed_key.keycode = KEY_S
+  game._unhandled_key_input(speed_key)
   for i in range(10):
+    game._process(0.1)
+  check(game.travel_distance < stopped_at and game.target_node == trip_target and game.speed >= -game.REVERSE_SPEED, "S backs up along the same path")
+  stopped_at = game.travel_distance
+  game._depart()
+  for i in range(30):
     game._process(0.1)
   check(game.travel_distance > stopped_at and game.target_node == trip_target, "Throttle resumes same route")
   stopped_at = game.travel_distance
@@ -112,23 +143,6 @@ func run() -> void:
   game.crystals = 9
   game._arrive()
   check(not game.finished, "Returning to entrance must not win")
-  check(game.remaining.has(game.layout.entrance), "Tutorial is mineable at spawn")
-  if not game.remaining.has(game.layout.entrance):
-    game.queue_free()
-    await process_frame
-    quit(1)
-    return
-  game.crystals = 0
-  game._arrive()
-  check("E" in game.status.text and "Пробел" in game.status.text, "First interaction is explained at spawn")
-  var tutorial: Node3D = game.ore_nodes[game.layout.entrance]
-  check(tutorial.get_child_count() == 1, "One tutorial crystal is visible")
-  game._mine()
-  check(game.crystals == 1 and not tutorial.get_child(0).visible, "First hit collects tutorial crystal")
-  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "HUD counts actual collected type")
-  game._mine()
-  check(game.crystals == 1, "Tutorial cannot be collected twice")
-  check(game._collected_counts().get("Учебный кристалл", 0) == 1, "Repeated mining cannot inflate type count")
   var pick_model: Node3D = game.pickaxe.get_node_or_null("CreativeTrioPickaxe")
   check(pick_model != null and pick_model.scene_file_path.ends_with("pickaxe.glb"), "Equipped pickaxe uses the downloaded model")
   var deposit_id: int = -1
@@ -141,11 +155,17 @@ func run() -> void:
   game._arrive()
   check(game._options().size() == 1, "Dead end permits exactly one return route")
   var deposit: Node3D = game.ore_nodes[deposit_id]
-  check(deposit.get_child_count() == 1, "Side branch has one crystal, without a cluster")
-  game._mine()
-  check(game.crystals == 1 and game.remaining[deposit_id] == 0, "One hit collects the single available crystal")
-  game._mine()
-  check(game.crystals == 1, "Depleted deposit cannot award extra crystals")
+  var count_at_deposit: int = game.layout.ore[deposit_id][1]
+  check(count_at_deposit == 2 and deposit.get_child(0).position.distance_to(deposit.get_child(1).position) >= 0.56, "Expanded deposit has two separated crystals")
+  game.xr_arranged_station = deposit_id
+  var target_center: Vector3 = deposit.get_child(0).to_global(Vector3.UP * 0.45)
+  game._xr_swing(target_center + Vector3.UP * 0.25, target_center - Vector3.UP * 0.25)
+  game._mine(0)
+  check(game.crystals == 1 and deposit.get_child(1).visible, "First target awards exactly once and leaves its neighbor intact")
+  game._mine(1)
+  game._mine(1)
+  check(game.crystals == 2 and game.remaining[deposit_id] == 0, "Second target awards exactly once")
+  check(game.guardian.memory.history[-2].crystal_index == 0 and game.guardian.memory.history[-1].crystal_index == 1, "History preserves the exact mining sequence")
   game._depart()
   var route: PackedVector3Array = game.travel_points
   check(route[0].is_equal_approx(game.layout.points[deposit_id]), "Reverse trip starts at the dead end")
@@ -174,6 +194,17 @@ func run() -> void:
       check(not game.moving and game.current_node == destination, "Every route must complete in both directions")
       check(game.cart.position.is_equal_approx(game.layout.points[destination]), "Every trip ends on its station")
       trips += 1
+  var last_station: int = game.current_node
+  var reverse_destination: int = game.route_history.back()
+  game._move_backward()
+  count = 0
+  while game.moving and count < 5000:
+    game._process(0.1)
+    count += 1
+  check(not game.moving and game.current_node == reverse_destination and game.current_node != last_station, "Reverse from a station returns to the actual previous station")
+  for child in game.get_node("ModularMine").get_children():
+    if child is Label3D:
+      check(child.billboard == BaseMaterial3D.BILLBOARD_DISABLED and is_equal_approx(child.pixel_size, 0.002) and child.width > 0, "Wall text uses a bounded fixed plane")
   # The first junction is a T approached from the south: east is right, west left.
   game.current_node = 1
   game.cart.rotation.y = 0.0
@@ -187,8 +218,60 @@ func run() -> void:
   game.current_node = game.layout.exit
   game._arrive()
   check(game.finished, "Nine crystals plus separate exit wins")
+  await verify_sign_clearance(game)
+  await verify_all_crystals()
   if failures == 0:
     print("PASS: early exit, entrance, depleted ore, %d directed trips, direction labels and victory" % trips)
   game.queue_free()
   await process_frame
   quit(1 if failures else 0)
+
+
+func verify_sign_clearance(game: Node3D) -> void:
+  game.guardian._install_cave_collision()
+  await physics_frame
+  await physics_frame
+  var state := game.get_world_3d().direct_space_state
+  for child in game.get_node("ModularMine").get_children():
+    if not child is Label3D:
+      continue
+    var label := child as Label3D
+    var closest := Vector3.ZERO
+    var distance := INF
+    for point: Vector3 in game.layout.points.values():
+      if point.distance_squared_to(label.position) < distance:
+        closest = point
+        distance = point.distance_squared_to(label.position)
+    var viewpoint := game.to_global(closest + Vector3.UP * 1.65)
+    check(label.global_basis.z.dot(viewpoint - label.global_position) > 0, "Wall label faces the rail at " + str(closest))
+    for x in [-0.48, 0.0, 0.48]:
+      for y in [-0.18, 0.0, 0.18]:
+        var point := label.to_global(Vector3(x, y, 0))
+        var trace := PhysicsRayQueryParameters3D.create(viewpoint, point, 2)
+        check(state.intersect_ray(trace).is_empty(), "Stone clips a wall label at " + str(closest))
+
+func verify_all_crystals() -> void:
+  var game: Node3D = load("res://main.tscn").instantiate()
+  root.add_child(game)
+  game.set_process(false)
+  game.guardian.encounter_enabled = false
+  game.xr_rig._place_controls()
+  game._update_vr_interactions(0.1)
+  var tutorial_deposit: Node3D = game.ore_nodes[game.layout.entrance]
+  var first_pose := tutorial_deposit.global_transform
+  game.moving = true
+  game._update_vr_interactions(0.1)
+  game.moving = false
+  game.xr_rig.position.x += 0.5
+  game._update_vr_interactions(0.1)
+  check(tutorial_deposit.global_transform.is_equal_approx(first_pose), "Revisiting does not move a placed crystal")
+  game._mine(0)
+  for id in game.layout.ore:
+    game.current_node = id
+    for index in range(int(game.layout.ore[id][1])):
+      game._mine(index)
+      game._mine(index)
+    check(game.remaining[id] == 0, "Every deposit can be depleted")
+  check(game.crystals == 13 and game.guardian.memory.history.size() == 13, "All thirteen crystals award exactly once")
+  game.queue_free()
+  await process_frame

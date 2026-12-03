@@ -62,9 +62,9 @@ func run() -> void:
   check(layout.ore.has(layout.entrance), "Tutorial crystal must be available before the first trip")
   for id in layout.ore:
     check(visited.has(id), "Every crystal deposit must be reachable")
-    check(layout.ore[id][1] == 1, "Each location contains exactly one collectible crystal")
+    check(layout.ore[id][1] in [1, 2], "Every deposit has one or two crystals")
     crystals += layout.ore[id][1]
-  check(crystals >= 10, "Tutorial plus side branches must still allow the nine-crystal goal")
+  check(crystals == 13, "Tutorial plus side branches must still allow the nine-crystal goal")
   print("LAYOUT: %d cells, %d stations, %d forks, %d dead ends, %.0f m track, %d crystals" % [cells.size(), points.size(), forks, dead_ends, total_length, crystals])
   await _test_support_collisions(layout)
   if failures == 0:

@@ -27,6 +27,37 @@ func run() -> void:
 	check(rig.has_method("_handle_stick"), "Controller stick handling is available")
 	if rig.has_signal("speed_adjust_requested") and rig.has_method("_handle_stick"):
 		_test_stick_controls(rig)
+	rig._place_controls()
+	rig.set_game_interactions(true, true)
+	var pumps: Array[int] = []
+	var brake: Array[float] = []
+	var swings: Array[Vector3] = []
+	rig.pump_requested.connect(func(): pumps.append(1))
+	rig.brake_requested.connect(func(amount: float): brake.append(amount))
+	rig.swing_requested.connect(func(_from: Vector3, to: Vector3): swings.append(to))
+	rig.right_hand.position = rig._pump_handle.position + Vector3.RIGHT * 0.19
+	check(rig._try_grab_control(rig.right_hand), "Pump can be grabbed by either end")
+	rig._apply_control_motion(Vector3(0, -0.085, 0))
+	check(pumps.is_empty(), "Half a stroke does not depart")
+	rig._apply_control_motion(Vector3(0, -0.025, 0))
+	check(pumps.size() == 1, "Short down-up stroke drives the cart without a button")
+	rig._release_control()
+	rig.left_hand.position = rig._brake_handle.position
+	check(rig._try_grab_control(rig.left_hand), "Brake has a separate grab target")
+	rig._apply_control_motion(Vector3(0, 0, 0.12))
+	check(not brake.is_empty() and is_equal_approx(brake.back(), 1.0), "Pulling the red handle applies full brake")
+	rig._release_control()
+	rig._sample_mining_tip(Vector3(0, 0.30, 0))
+	for step in range(1, 21):
+		rig._sample_mining_tip(Vector3(0, 0.30 - step * 0.0003, 0))
+	check(not swings.is_empty(), "Slow motion is accumulated and tested for crystal contact")
+	rig.head.position = Vector3(0.6, 0.3, 0)
+	rig.set_seat_follow(true)
+	rig._stabilize_seat(1.0)
+	check(absf(rig.position.x + rig.head.position.x) <= 0.29 and is_equal_approx(rig.head.position.y, 0.3), "Recentering limits lateral drift without moving the tracked head pose")
+	rig.position = Vector3.ZERO
+	rig.right_hand.position = Vector3.ZERO
+	rig.left_hand.position = Vector3.ZERO
 	var target := Node3D.new()
 	target.set_meta("guardian_choice", 3)
 	world.add_child(target)

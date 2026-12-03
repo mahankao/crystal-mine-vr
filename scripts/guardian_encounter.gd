@@ -139,9 +139,9 @@ func _install_cave_collision() -> void:
     shape.shape = shapes[key]
     wall.add_child(shape)
 
-func record_crystal(id: int) -> void:
+func record_crystal(id: int, crystal_index := 0) -> void:
   var ore: Array = game.layout.ore[id]
-  memory.record({"id": id, "name": ore[0], "color": ore[2]})
+  memory.record({"id": id, "name": ore[0], "color": ore[2], "crystal_index": crystal_index})
   if encounter_enabled and state == "sleeping" and memory.history.size() == 6:
     awaken()
 
@@ -227,7 +227,7 @@ func _physics_process(delta: float) -> void:
   if pending_mouse:
     pending_mouse = false
     _perform_mouse_pick(mouse_position)
-  if state == "braking" and (not game.moving or game.speed < 0.02):
+  if state == "braking" and (not game.moving or absf(game.speed) < 0.02):
     _prepare_approach()
   var desired := Vector3.ZERO
   if state in ["chasing", "approaching"] and path_index < chase_path.size():
@@ -350,7 +350,7 @@ func begin_trial() -> void:
   memory.start_trial(palette)
   _set_state("trial")
   _show_options()
-  game._set_status("Испытание памяти: 1–5 / ЛКМ — выбрать, E / Пробел — передать. В VR — луч/триггер или захват и передача.")
+  game._set_status("Наведите контроллер на кристалл с ответом и нажмите курок." if game.xr_active else "Испытание памяти: 1–5 / ЛКМ — выбрать, E / Пробел — передать.")
 
 func _show_options() -> void:
   _clear_choices()
@@ -453,7 +453,7 @@ func fail(reason: String) -> void:
   golem.play_state("attack")
   game.finished = true
   defeat_label.text = "ПОРАЖЕНИЕ\n%s\nR — начать заново" % reason
-  vr_defeat.text = "ПОРАЖЕНИЕ\n%s\nA / X — начать заново" % reason
+  vr_defeat.text = "ПОРАЖЕНИЕ\n%s\nA справа или X слева — начать заново" % reason
   _set_state("attacking")
 
 func escape() -> void:
@@ -509,7 +509,8 @@ func _clear_choices() -> void:
 
 func _update_trial_label() -> void:
   if is_instance_valid(trial_label) and not memory.completed:
-    trial_label.text = "ХРАНИТЕЛЬ ШАХТЫ · %d / 3\nОтдай кристалл, добытый %d-м\nОсталось %.0f с · выберите и передайте" % [memory.current_round + 1, memory.ordinal(), ceilf(memory.time_remaining)]
+    var instructions := "Наведите контроллер и нажмите курок" if game.xr_active else "Выберите и передайте"
+    trial_label.text = "ХРАНИТЕЛЬ ШАХТЫ · %d / 3\nОтдай кристалл, добытый %d-м\nОсталось %.0f с\n%s" % [memory.current_round + 1, memory.ordinal(), ceilf(memory.time_remaining), instructions]
 
 func _make_fade() -> void:
   var layer := CanvasLayer.new()
@@ -572,6 +573,8 @@ func _capture_radius() -> float:
     return capture_distance
   var direction: Vector3 = game.travel_points[game.travel_segment + 1] - game.travel_points[game.travel_segment]
   var toward: Vector3 = body.global_position - game.cart.global_position
+  if game.speed < 0.0:
+    direction = -direction
   direction.y = 0
   toward.y = 0
   if direction.normalized().dot(toward.normalized()) > 0.25:

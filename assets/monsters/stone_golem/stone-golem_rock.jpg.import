@@ -4,8 +4,9 @@ importer="texture"
 type="CompressedTexture2D"
 uid="uid://fk6dewiccdkc"
 path.s3tc="res://.godot/imported/stone-golem_rock.jpg-7079488897afbc23e3dfde508e0ed639.s3tc.ctex"
+path.etc2="res://.godot/imported/stone-golem_rock.jpg-7079488897afbc23e3dfde508e0ed639.etc2.ctex"
 metadata={
-"imported_formats": ["s3tc_bptc"],
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
 }
 generator_parameters={
@@ -15,7 +16,7 @@ generator_parameters={
 [deps]
 
 source_file="res://assets/monsters/stone_golem/stone-golem_rock.jpg"
-dest_files=["res://.godot/imported/stone-golem_rock.jpg-7079488897afbc23e3dfde508e0ed639.s3tc.ctex"]
+dest_files=["res://.godot/imported/stone-golem_rock.jpg-7079488897afbc23e3dfde508e0ed639.s3tc.ctex", "res://.godot/imported/stone-golem_rock.jpg-7079488897afbc23e3dfde508e0ed639.etc2.ctex"]
 
 [params]
 

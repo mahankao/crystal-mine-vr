@@ -66,7 +66,7 @@ static func build() -> Dictionary:
     names[i] = "%s · %02d" % [zone, i]
     var index := BRANCH_ENDS.find(cell)
     if index != -1:
-      ore[i] = [ore_names[index], 1, ore_colors[index]]
+      ore[i] = [ore_names[index], 2 if index in [0, 3, 6] else 1, ore_colors[index]]
       names[i] = "Забой: %s" % ore_names[index]
   names[station_ids[ENTRANCE]] = "Вход в шахту"
   names[station_ids[EXIT]] = "Выход на поверхность"

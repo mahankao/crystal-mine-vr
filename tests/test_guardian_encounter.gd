@@ -37,13 +37,14 @@ func run() -> void:
   var touches_timber: bool = guardian.body.test_move(Transform3D(Basis.IDENTITY, probe_origin), Vector3(-6, 0, 0), hit)
   check(touches_timber and hit.get_collider().collision_layer & 16, "Actual golem capsule is physically blocked by timber")
   check(guardian.state == "sleeping" and not guardian.body.visible, "Golem starts hidden")
+  game._mine()
   var ids: Array = game.layout.ore.keys()
-  for i in range(6):
-    game.current_node = ids[i]
+  for i in range(5):
+    game.current_node = ids[i + 1]
     game._arrive()
     guardian.trail = guardian.navigator.find_path(game.layout.points[game.layout.entrance], game.cart.position)
     game._mine()
-    if i < 5:
+    if i < 4:
       check(guardian.state == "sleeping", "Five crystals do not awaken the guardian")
   check(guardian.state == "awakening" and guardian.body.visible, "Sixth crystal awakens exact golem")
   check(guardian.golem.animation_player.current_animation == "Roar", "Real Roar clip plays")
@@ -135,6 +136,7 @@ func run() -> void:
   await process_frame
   game = make_game()
   guardian = game.guardian
+  game._mine()
   game._depart()
   game.travel_distance = 15.0
   game.speed = game.SPEED
@@ -158,6 +160,7 @@ func run() -> void:
   # Meeting head-on must reserve the cart's full smooth braking distance.
   guardian = game.guardian
   game.crystals = 0
+  game._mine()
   game._depart()
   game.speed = game.SPEED
   seed_memory(game)

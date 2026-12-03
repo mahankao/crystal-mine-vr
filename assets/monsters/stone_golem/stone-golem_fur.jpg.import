@@ -4,8 +4,9 @@ importer="texture"
 type="CompressedTexture2D"
 uid="uid://cky7thl4aord0"
 path.s3tc="res://.godot/imported/stone-golem_fur.jpg-2664bf340f66fda6c655c4f6afe63900.s3tc.ctex"
+path.etc2="res://.godot/imported/stone-golem_fur.jpg-2664bf340f66fda6c655c4f6afe63900.etc2.ctex"
 metadata={
-"imported_formats": ["s3tc_bptc"],
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
 }
 generator_parameters={
@@ -15,7 +16,7 @@ generator_parameters={
 [deps]
 
 source_file="res://assets/monsters/stone_golem/stone-golem_fur.jpg"
-dest_files=["res://.godot/imported/stone-golem_fur.jpg-2664bf340f66fda6c655c4f6afe63900.s3tc.ctex"]
+dest_files=["res://.godot/imported/stone-golem_fur.jpg-2664bf340f66fda6c655c4f6afe63900.s3tc.ctex", "res://.godot/imported/stone-golem_fur.jpg-2664bf340f66fda6c655c4f6afe63900.etc2.ctex"]
 
 [params]
 

@@ -107,6 +107,7 @@ func build(layout: Dictionary) -> Node3D:
     _rubble(p, closed, id)
   _exit_landmark(layout)
   _flush_batches()
+  fit_signs(root, layout)
   ensure_support_collisions(root)
   return root
 
@@ -229,6 +230,31 @@ func _lantern(p: Vector3, color: Color, energy: float) -> void:
   light.omni_attenuation = 1.35
   light.shadow_enabled = false
   root.add_child(light)
+
+static func fit_signs(mine: Node3D, layout: Dictionary) -> void:
+  for child in mine.get_children():
+    if not child is Label3D:
+      continue
+    var label := child as Label3D
+    var nearest := Vector3.ZERO
+    var nearest_distance := INF
+    for point: Vector3 in layout.points.values():
+      var distance := label.position.distance_squared_to(point)
+      if distance < nearest_distance:
+        nearest = point
+        nearest_distance = distance
+    var outward := label.position - nearest
+    outward.y = 0.0
+    if outward.length_squared() < 0.01:
+      continue
+    outward = outward.normalized()
+    label.position = nearest + outward * 1.75 + Vector3.UP * 2.2
+    label.rotation.y = atan2(-outward.x, -outward.z)
+    label.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+    label.font_size = 36
+    label.pixel_size = 0.002
+    label.width = 520
+    label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 func _sign(p: Vector3, text: String, color: Color) -> void:
   var label := Label3D.new()

@@ -4,8 +4,9 @@ importer="texture"
 type="CompressedTexture2D"
 uid="uid://b2r4uwi3xqhqw"
 path.s3tc="res://.godot/imported/pickaxe_Diffuse_palette_2.jpg-43c8b97bfae616058e0359a2aa4e70ee.s3tc.ctex"
+path.etc2="res://.godot/imported/pickaxe_Diffuse_palette_2.jpg-43c8b97bfae616058e0359a2aa4e70ee.etc2.ctex"
 metadata={
-"imported_formats": ["s3tc_bptc"],
+"imported_formats": ["s3tc_bptc", "etc2_astc"],
 "vram_texture": true
 }
 generator_parameters={
@@ -15,7 +16,7 @@ generator_parameters={
 [deps]
 
 source_file="res://assets/creative_trio/pickaxe_Diffuse_palette_2.jpg"
-dest_files=["res://.godot/imported/pickaxe_Diffuse_palette_2.jpg-43c8b97bfae616058e0359a2aa4e70ee.s3tc.ctex"]
+dest_files=["res://.godot/imported/pickaxe_Diffuse_palette_2.jpg-43c8b97bfae616058e0359a2aa4e70ee.s3tc.ctex", "res://.godot/imported/pickaxe_Diffuse_palette_2.jpg-43c8b97bfae616058e0359a2aa4e70ee.etc2.ctex"]
 
 [params]
 
