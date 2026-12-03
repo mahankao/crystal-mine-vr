@@ -43,6 +43,7 @@ cart_brake={
 }
 
 [rendering]
+textures/vram_compression/import_etc2_astc=true
 
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
@@ -52,3 +53,8 @@ renderer/rendering_method.mobile="gl_compatibility"
 openxr/enabled=true
 openxr/startup_alert=false
 shaders/enabled=true
+
+[gameplay]
+
+crystal_goal=5
+final_grace_seconds=15.0

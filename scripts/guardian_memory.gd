@@ -13,7 +13,7 @@ var rng := RandomNumberGenerator.new()
 func record(crystal: Dictionary) -> void:
   history.append(crystal.duplicate())
 
-func start_trial(available: Array, seed_value := -1) -> void:
+func start_trial(available: Array, seed_value := -1, rounds := 3) -> void:
   palette = available.duplicate(true)
   if seed_value < 0:
     rng.randomize()
@@ -29,7 +29,7 @@ func start_trial(available: Array, seed_value := -1) -> void:
     return
   var pool: Array = range(history.size())
   _shuffle(pool)
-  for i in range(mini(3, pool.size())):
+  for i in range(mini(rounds, pool.size())):
     question_indices.append(pool[i])
   _make_options()
 

@@ -99,7 +99,7 @@ func run() -> void:
   check(not game.finished, "Reaching exit with insufficient crystals must not win")
   check(not game._options().is_empty(), "Player can leave exit to collect missing crystals")
   game.current_node = game.layout.entrance
-  game.crystals = 9
+  game.crystals = game.crystal_goal
   game._arrive()
   check(not game.finished, "Returning to entrance must not win")
   check(game.remaining.has(game.layout.entrance), "Tutorial is mineable at spawn")
@@ -167,10 +167,15 @@ func run() -> void:
       check("НАПРАВО" in game._direction_name(neighbor), "East is right when facing north")
     elif direction.x < -0.1:
       check("НАЛЕВО" in game._direction_name(neighbor), "West is left when facing north")
-  game.crystals = 9
+  game.crystals = game.crystal_goal
   game.current_node = game.layout.exit
   game._arrive()
-  check(game.finished, "Nine crystals plus separate exit wins")
+  check(not game.finished, "Five crystals without a final encounter do not open the exit")
+  game.guardian.final_resolved = true
+  game.guardian.grant_grace = true
+  game.guardian._set_state("retreating")
+  game.guardian._finish_retreat()
+  check(game.finished, "Five crystals after the final encounter open the exit")
   if failures == 0:
     print("PASS: early exit, entrance, depleted ore, %d directed trips, direction labels and victory" % trips)
   game.queue_free()

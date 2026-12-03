@@ -160,30 +160,155 @@ func test_capture(correct: bool, timeout := false) -> void:
   else:
     game.xr_rig.choice_requested.emit(answer if correct else (answer + 1) % 5)
   if correct:
+    check(guardian.early_requested and guardian.early_completed, "Early handoff sets the persistent flags")
+    check(game.crystals == 0, "Exactly one crystal is donated")
     guardian.advance(1.1)
-    check(guardian.state == "patrol" and not guardian.blocks_controls() and not guardian.last_chance, "Correct answer releases the cart and restores patrol")
-    check(game.crystals == 1 and game.requested_speed == game.SPEED, "Success preserves ore and resumes with normal acceleration")
-  else:
-    check(guardian.last_chance and not guardian.blocks_controls() and not game.finished, "Wrong answer or timeout grants last chance")
-    check(not game.exit_distances.is_empty(), "Last chance plans junction defaults toward exit")
-    if timeout:
-      for step in range(3500):
-        if game.finished:
-          break
-        game._process(STEP)
-        if not game.moving:
-          game._depart()
-      check(game.current_node == game.layout.exit and game.finished and guardian.state == "escaped", "Default junctions guide the last chance cart to an actual exit stop")
+  check(guardian.state == "retreating" and guardian.release_remaining == 0.0, "Early interaction ends with physical retreat")
+  for step in range(160):
+    if guardian.state == "patrol":
+      break
+    await tick(game)
+  check(guardian.state == "patrol" and not guardian.blocks_controls(), "Guardian clears the rails to release the cart")
+  for step in range(48):
+    await tick(game)
+  check(guardian.state == "patrol" and not guardian.player_visible, "Early encounter cannot repeat even near the cart")
+  game.queue_free()
+  await process_frame
+
+func test_ruby_passage() -> void:
+  var game := make_game()
+  var guardian: Node3D = game.guardian
+  var ruby := -1
+  for id in game.layout.ore:
+    if game.layout.ore[id][0] == "Рубин":
+      ruby = id
+  check(ruby >= 0, "Ruby deposit exists")
+  if ruby < 0:
+    game.queue_free()
+    return
+  var mouth: int = game.neighbors[ruby][0]
+  var towards: int = guardian.patrol_neighbors[mouth][0]
+  var route: PackedVector3Array = game._route_between(mouth, towards)
+  var start: Vector3 = route[9]
+  var end: Vector3 = route[24]
+  var axis := (end - start).normalized()
+  var side := Vector3.UP.cross(axis)
+  var rock := StaticBody3D.new()
+  rock.collision_layer = 16
+  game.add_child(rock)
+  rock.position = start + axis * 2.5 + side * 0.62 + Vector3.UP
+  var collision := CollisionShape3D.new()
+  var shape := BoxShape3D.new()
+  shape.size = Vector3(0.65, 2.0, 0.65)
+  collision.shape = shape
+  rock.add_child(collision)
+  guardian.body.global_position = start
+  guardian.early_requested = true
+  guardian.early_completed = true
+  guardian._repath(end)
+  await physics_frame
+  await physics_frame
+  var previous: Vector3 = guardian.body.global_position
+  var went_around := false
+  for step in range(150):
+    await tick(game)
+    var actual: Vector3 = guardian.body.global_position
+    check(actual.distance_to(previous) < 0.8, "Obstacle avoidance never teleports")
+    previous = actual
+    if (actual - start).dot(axis) > 4.0:
+      went_around = true
+      break
+  check(went_around, "Capsule passes a physical obstacle near the ruby junction: " + str([start, end, guardian.body.global_position, guardian.patrol_goal]))
+  guardian._set_state("final_chase")
+  guardian.watched_waypoint = guardian.chase_path[guardian.path_index]
+  guardian.best_waypoint_distance = 0.0
+  guardian.path_finished = false
+  guardian._recover_if_stalled(guardian.STUCK_SECONDS + 0.05)
+  check(guardian.recovery_hold > 0.0, "Lack of progress enables a detour before periodic chase repathing")
+  game.queue_free()
+  await process_frame
+
+func test_final(pump_interval: float) -> void:
+  var game := make_game()
+  var guardian: Node3D = game.guardian
+  check(game.crystal_goal == 5 and not guardian.early_requested and not guardian.final_unlocked and guardian.release_remaining == 0.0, "New session resets both encounters")
+  game._mine()
+  guardian.early_requested = true
+  guardian.early_completed = true
+  game.donate_crystal(guardian.memory.history[0].name)
+  for id in game.layout.ore:
+    if id == game.layout.entrance:
+      continue
+    game.current_node = id
+    game._arrive()
+    game._mine()
+    if game.crystals < game.crystal_goal:
+      check(not guardian.final_unlocked, "Final remains locked before five retained crystals")
     else:
-      for step in range(42):
-        await tick(game)
-      check(guardian.release_remaining == 0.0, "Player gets time to leave after release")
-      guardian.body.global_position = game.cart.position + Vector3.FORWARD * 7.0
-      for step in range(180):
-        await tick(game)
-        if guardian.state == "defeat":
-          break
-      check(game.finished and guardian.state == "defeat" and guardian.defeat_label.visible, "Second physical capture after a wrong answer loses the game")
+      break
+  check(game.crystals == 5 and guardian.memory.history.size() == 6 and guardian.final_unlocked, "Five retained crystals activate the final after one donation")
+  var entry: int = game.layout.entrance
+  var junction: int = game.neighbors[entry][0]
+  place_cart_on_edge(game, entry, junction, 42)
+  guardian.body.global_position = game.cart.position + Vector3.FORWARD * 5.0
+  await physics_frame
+  await physics_frame
+  guardian._set_state("chasing")
+  guardian.capture()
+  for step in range(160):
+    await tick(game, true)
+    if guardian.state == "trial":
+      break
+  check(guardian.state == "trial" and guardian.final_trial and guardian.memory.question_indices.size() == 3, "Final challenge starts independently of the early encounter")
+  if guardian.state != "trial":
+    game.queue_free()
+    await process_frame
+    return
+  for round_index in range(3):
+    var correct: Dictionary = guardian.memory.history[guardian.memory.question_indices[guardian.memory.current_round]]
+    guardian.submit_answer(guardian.memory.options().find(correct))
+    guardian.advance(0.6)
+  check(guardian.state == "reward" and guardian.release_remaining == 0.0, "Reward does not consume any grace time")
+  guardian.advance(0.5)
+  check(guardian.state == "retreating" and guardian.release_remaining == 0.0, "Grace waits for the golem to clear the cart")
+  for step in range(160):
+    await tick(game, true)
+    if guardian.state == "grace":
+      break
+  check(guardian.state == "grace" and is_equal_approx(guardian.release_remaining, 15.0) and not guardian.blocks_controls(), "Full fifteen seconds with free controls after withdrawal")
+  if guardian.state != "grace":
+    game.queue_free()
+    await process_frame
+    return
+  game._set_paused(true)
+  guardian.advance(5.0)
+  check(is_equal_approx(guardian.release_remaining, 15.0), "Pause preserves final grace")
+  game._set_paused(false)
+  guardian.capture()
+  guardian._defeat("Synthetic attack during grace")
+  check(guardian.state == "grace" and not game.finished, "The protection rejects capture and defeat")
+  var origin: Vector3 = game.cart.global_position
+  var pump_clock := pump_interval
+  for step in range(3500):
+    pump_clock += STEP
+    if pump_clock >= pump_interval:
+      game._apply_lever_drive()
+      pump_clock = 0.0
+    await tick(game, true)
+    if step == 50:
+      check(game.cart.global_position.distance_to(origin) > 3.0, "Repeated lever commands accelerate the cart during grace")
+    if guardian.state == "final_chase" or game.finished:
+      break
+  check(guardian.state == "final_chase", "Final pursuit starts when the protection expires")
+  for step in range(5900):
+    if game.finished:
+      break
+    pump_clock += STEP
+    if pump_clock >= pump_interval:
+      game._apply_lever_drive()
+      pump_clock = 0.0
+    await tick(game, true)
+  check(game.finished and guardian.state == "escaped" and game.current_node == game.layout.exit, "Cart can reach the exit with lever cadence " + str(pump_interval))
   game.queue_free()
   await process_frame
 
@@ -193,6 +318,9 @@ func run() -> void:
   await test_capture(true)
   await test_capture(false)
   await test_capture(false, true)
+  await test_ruby_passage()
+  await test_final(0.7)
+  await test_final(1.2)
   if failures == 0:
-    print("PASS: physical patrol, refuge, line of sight, audio, search, capture, memory, release and last chance")
+    print("PASS: patrol, first delivery, retreat, final grace, pause and two escape cadences")
   quit(1 if failures else 0)

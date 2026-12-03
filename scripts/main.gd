@@ -6,7 +6,6 @@ const Builder = preload("res://scripts/mine_builder.gd")
 const PICKAXE_MODEL = preload("res://assets/creative_trio/pickaxe.glb")
 const SPEED := 2.8
 const ACCELERATION := 1.2
-const CRYSTAL_GOAL := 9
 const SWITCH_WINDOW := 12.0
 const SWITCH_LOCK := 2.0
 const STRAIGHT_ANGLE := 0.6
@@ -64,6 +63,8 @@ var requested_speed := SPEED
 var total_distance := 0.0
 var elapsed := 0.0
 var crystals := 0
+var crystal_goal := 5
+var donated_crystal := ""
 var remaining := {}
 var visited := {}
 var cart: Node3D
@@ -96,6 +97,7 @@ var support_bodies: Array[StaticBody3D] = []
 var safety_opacity := 0.0
 
 func _ready() -> void:
+  crystal_goal = int(ProjectSettings.get_setting("gameplay/crystal_goal", 5))
   layout = Layout.build()
   current_node = layout.entrance
   for id in layout.points:
@@ -463,13 +465,15 @@ func _arrive() -> void:
       smallest_angle = angle
       selected_index = i
   if current_node == layout.exit:
-    if crystals >= CRYSTAL_GOAL or guardian.last_chance:
+    if crystals >= crystal_goal and guardian.exit_unlocked():
       finished = true
       guardian.escape()
       var restart := "Новая поездка доступна в меню" if xr_active else "R — новая поездка"
       _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м\n%s" % [crystals, total_distance, restart])
+    elif crystals >= crystal_goal:
+      _set_status("Выход найден. Завершите финальную встречу с Хранителем.")
     else:
-      _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
+      _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (crystal_goal - crystals))
   elif current_node in layout.ore:
     var mine := "ударьте киркой" if xr_active else "E / Пробел"
     var depart := "рычаг «Ход»" if xr_active else "W"
@@ -518,9 +522,9 @@ func _mine() -> void:
     pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
     pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
   if current_node == layout.entrance:
-    _set_status("Первый кристалл собран. Для выхода нужно 9 кристаллов. " + _ride_controls())
+    _set_status("Первый кристалл собран. Цель: %d кристаллов. %s" % [crystal_goal, _ride_controls()])
     return
-  _set_status("+1 %s · %d / %d. %s" % [layout.ore[current_node][0], crystals, CRYSTAL_GOAL, "Теперь найдите дальний выход!" if crystals >= CRYSTAL_GOAL else "Исследуйте другие забои."])
+  _set_status("+1 %s · %d / %d. %s" % [layout.ore[current_node][0], crystals, crystal_goal, "Теперь найдите дальний выход!" if crystals >= crystal_goal else "Исследуйте другие забои."])
 
 func _make_environment() -> void:
   var world := WorldEnvironment.new()
@@ -622,7 +626,7 @@ func _make_ui() -> void:
   stack.add_child(desktop_menu)
   desktop_menu.hide()
   var instructions := Label.new()
-  instructions.text = "Соберите 9 кристаллов и найдите выход.\nW / S — скорость, B — тормоз, A / Q / D — выбор пути.\nE — добыть на остановке. У Хранителя выберите кристалл и нажмите E."
+  instructions.text = "Соберите %d кристаллов и найдите выход.\nW / S — скорость, B — тормоз, A / Q / D — выбор пути.\nE — добыть на остановке. У Хранителя выберите кристалл и нажмите E." % crystal_goal
   desktop_menu.add_child(instructions)
   var resume := Button.new()
   desktop_resume = resume
@@ -670,7 +674,7 @@ func _center_player() -> void:
     camera.rotation = Vector3.ZERO
 
 func _update_ui() -> void:
-  hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
+  hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, crystal_goal, total_distance, int(elapsed) / 60, int(elapsed) % 60]
   inventory.text = _inventory_text(true)
   if guardian.blocks_controls():
     info.text = "Хранитель шахты · %s" % {"braking": "плавная остановка", "approaching": "приближается", "trial": "испытание памяти — %.0f с" % ceilf(guardian.memory.time_remaining), "reward": "испытание пройдено", "attacking": "неверный ответ", "defeat": "поражение"}.get(guardian.state, "")
@@ -689,19 +693,28 @@ func _update_ui() -> void:
       var text := _direction_name(id) + known
       labels.append("[ %s ]" % text if i == selected_index else text)
     info.text = "%s   |   %s" % [layout.names[current_node], "     ".join(labels)]
-  if guardian.last_chance and not finished and not guardian.blocks_controls():
+  if guardian.state == "grace":
+    info.text = "Побег · защита ещё %.0f с · %s" % [ceilf(guardian.release_remaining), _ride_controls()]
+  if guardian.final_resolved and not finished and not guardian.blocks_controls():
     info.text += "   Последний шанс · к выходу"
   if xr_active:
     xr_menu.set_finished(finished and guardian.state in ["defeat", "escaped"])
     xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
-    xr_hud.text = "%d / %d кристаллов\n%s" % [crystals, CRYSTAL_GOAL, status.text if not moving or finished else info.text]
+    xr_hud.text = "%d / %d кристаллов\n%s" % [crystals, crystal_goal, status.text if not moving or finished else info.text]
   hud_panel.offset_top = -maxf(178.0, hud_panel.get_child(0).get_combined_minimum_size().y + 20.0)
 
 func _collected_counts() -> Dictionary:
   var counts := {}
   for crystal in guardian.memory.history:
     counts[crystal.name] = counts.get(crystal.name, 0) + 1
+  if not donated_crystal.is_empty():
+    counts[donated_crystal] = maxi(0, counts.get(donated_crystal, 0) - 1)
   return counts
+
+func donate_crystal(ore_name: String) -> void:
+  if donated_crystal.is_empty() and crystals > 0:
+    donated_crystal = ore_name
+    crystals -= 1
 
 func _inventory_text(colored: bool) -> String:
   var counts := _collected_counts()
@@ -709,7 +722,7 @@ func _inventory_text(colored: bool) -> String:
   for id in layout.ore:
     var ore: Array = layout.ore[id]
     var name_value: String = ore[0]
-    if not counts.has(name_value):
+    if counts.get(name_value, 0) <= 0:
       continue
     var text := "%s ×%d" % [name_value, counts[name_value]]
     labels.append("[color=#%s]● %s[/color]" % [ore[2].to_html(false), text] if colored else text)
@@ -755,6 +768,7 @@ func _make_xr_rig() -> void:
     xr_hud.position = Vector3(0, -0.39, -0.95)
     get_view_camera().add_child(xr_hud)
     xr_menu = preload("res://scripts/cart_menu.gd").new()
+    xr_menu.crystal_goal = crystal_goal
     get_view_camera().add_child(xr_menu)
     xr_menu.pause_requested.connect(_toggle_pause)
     xr_menu.center_requested.connect(_center_player)

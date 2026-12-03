@@ -21,13 +21,26 @@ const CONFIRM_RANGE := 13.0
 const REFUGE_DEPTH := 6.0
 const PATROL_SPEED := 1.45
 const SEARCH_TIME := 4.0
-const RELEASE_TIME := 5.0
+const RETREAT_CLEARANCE := 3.6
+const STUCK_SECONDS := 0.85
+const MIN_PROGRESS := 0.12
 
 var state := "inactive"
 var state_elapsed := 0.0
-var last_chance := false
 var release_remaining := 0.0
-var search_after_release := false
+var early_requested := false
+var early_completed := false
+var final_unlocked := false
+var final_trial := false
+var final_resolved := false
+var grace_duration := 15.0
+var grant_grace := false
+var route_destination := Vector3.ZERO
+var watched_waypoint := Vector3.INF
+var best_waypoint_distance := INF
+var recovery_tries := 0
+var avoidance_side := 1.0
+var recovery_hold := 0.0
 var patrol_neighbors := {}
 var patrol_goal := -1
 var patrol_previous := -1
@@ -35,7 +48,6 @@ var patrol_recovering := false
 var last_seen := Vector3.ZERO
 var player_visible := false
 var path_finished := true
-var resume_speed := 0.0
 var body: CharacterBody3D
 var golem: Node3D
 var offering: Marker3D
@@ -46,7 +58,6 @@ var path_index := 0
 var repath_clock := 0.0
 var blocked_clock := 0.0
 var approach_target := Vector3.ZERO
-var approach_offset := 1.4
 var approach_attempt := 0
 var trial_root: Node3D
 var trial_label: Label3D
@@ -68,6 +79,7 @@ var head_guard: AnimatableBody3D
 
 func configure(owner_game: Node3D) -> void:
   game = owner_game
+  grace_duration = maxf(0.0, float(ProjectSettings.get_setting("gameplay/final_grace_seconds", 15.0)))
   navigator.configure(game.layout)
   body = CharacterBody3D.new()
   body.name = "GuardianBody"
@@ -171,6 +183,14 @@ func _install_cave_collision() -> void:
 func record_crystal(id: int) -> void:
   var ore: Array = game.layout.ore[id]
   memory.record({"id": id, "name": ore[0], "color": ore[2]})
+  if encounter_enabled and game.crystals >= game.crystal_goal:
+    final_unlocked = true
+
+func exit_unlocked() -> bool:
+  return not encounter_enabled or final_resolved and state != "retreating"
+
+func _passive() -> bool:
+  return early_requested and not final_unlocked
 
 func _is_terminal(id: int) -> bool:
   return game.neighbors[id].size() == 1
@@ -220,7 +240,11 @@ func _next_patrol_route() -> void:
       if distance < nearest_distance:
         nearest = id
         nearest_distance = distance
+  if nearest < 0:
+    return
   var options: Array = patrol_neighbors[nearest].duplicate()
+  if options.is_empty():
+    return
   if options.size() > 1:
     options.erase(patrol_goal if patrol_recovering else patrol_previous)
   patrol_previous = nearest
@@ -229,23 +253,51 @@ func _next_patrol_route() -> void:
   _repath(_station_position(patrol_goal))
 
 func _retreat() -> void:
-  _return_to_patrol()
-  # Pick a direction away from the stopped cart. Reuse the main network
-  # and keep the model in the same place while switching navigation goals.
-  var away: Vector3 = (body.global_position - game.cart.global_position).normalized()
+  _set_state("retreating")
+  golem.set_chasing(false)
+  golem.play_state("walk")
+  var origin := body.global_position
+  var cart_position: Vector3 = game.cart.global_position
   var best := -INF
+  var target := origin
   for id in patrol_neighbors:
-    var offset := _station_position(id) - body.global_position
-    if offset.length() < 2.0:
+    var candidate := _station_position(id)
+    var path: PackedVector3Array = navigator.find_path(game.to_local(origin), game.to_local(candidate))
+    var length := Navigator.length(path)
+    if length < RETREAT_CLEARANCE:
       continue
-    var score := offset.normalized().dot(away) * 24.0 - offset.length()
+    var first_step: Vector3 = game.to_global(path[mini(5, path.size() - 1)])
+    var cleared := first_step.distance_to(cart_position) - origin.distance_to(cart_position)
+    var score := cleared * 6.0 - length * 0.12
     if score > best:
       best = score
-      patrol_goal = id
-  _repath(_station_position(patrol_goal))
+      target = candidate
+  _repath(target)
+
+func _finish_retreat() -> void:
+  if final_resolved:
+    release_remaining = grace_duration if grant_grace else 0.0
+    _set_state("grace" if release_remaining > 0.0 else "final_chase")
+    if not game.moving and game.current_node == game.layout.exit:
+      game._arrive()
+      if game.finished:
+        return
+    if state == "final_chase":
+      _start_final_chase()
+    else:
+      game._set_status("Путь свободен. У вас %.0f с, чтобы разогнать вагонетку." % release_remaining)
+  else:
+    _return_to_patrol()
+    game._set_status("Хранитель ушёл. Продолжайте добычу.")
+
+func _start_final_chase() -> void:
+  _set_state("final_chase")
+  golem.set_chasing(true)
+  _repath(game.cart.global_position)
+  game._set_status("Хранитель начал погоню. К выходу!")
 
 func advance(delta: float) -> void:
-  if game == null:
+  if game == null or get_tree().paused:
     return
   culling_clock += delta
   if culling_clock >= 0.5:
@@ -256,7 +308,11 @@ func advance(delta: float) -> void:
     var distance := body.global_position.distance_to(game.cart.global_position)
     var proximity := 1.0 - smoothstep(3.0, NOTICE_RANGE, distance)
     tension.volume_db = move_toward(tension.volume_db, lerpf(-42.0, -12.0, proximity), delta * 30.0)
-  if state == "trial":
+  if state == "grace":
+    release_remaining = maxf(0.0, release_remaining - delta)
+    if release_remaining <= 0.0:
+      _start_final_chase()
+  elif state == "trial":
     if transferring:
       transfer_clock -= delta
       if transfer_clock <= 0.0:
@@ -279,7 +335,7 @@ func advance(delta: float) -> void:
       vr_defeat.show()
 
 func _physics_process(delta: float) -> void:
-  if game == null or state in ["inactive", "escaped", "defeat"]:
+  if game == null or get_tree().paused or state in ["inactive", "escaped", "defeat"]:
     return
   player_guard.global_position = game.cart.global_position
   head_guard.global_position = game.get_view_camera().global_position
@@ -289,12 +345,12 @@ func _physics_process(delta: float) -> void:
   if state in ["patrol", "suspicious", "chasing", "searching"]:
     _update_hunt(delta)
   if state == "braking" and (not game.moving or game.speed < 0.02):
-    if last_chance:
-      _defeat("Хранитель догнал вас во второй раз")
+    if final_resolved:
+      _defeat("Хранитель догнал вас у выхода")
     else:
       _prepare_approach()
   var desired := Vector3.ZERO
-  var navigating := state in ["patrol", "suspicious", "chasing", "searching", "approaching"]
+  var navigating := state in ["patrol", "suspicious", "chasing", "searching", "approaching", "retreating", "grace", "final_chase"]
   if navigating and path_index < chase_path.size():
     var next := chase_path[path_index]
     var offset := next - body.global_position
@@ -305,33 +361,36 @@ func _physics_process(delta: float) -> void:
       offset = next - body.global_position
       offset.y = 0
     path_finished = path_index == chase_path.size() - 1 and offset.length() < 0.18
-    var movement_speed := chase_speed if state == "chasing" else PATROL_SPEED
+    var movement_speed := chase_speed if state in ["chasing", "final_chase"] else PATROL_SPEED
     desired = offset.normalized() * minf(movement_speed, offset.length() / maxf(delta, 0.001))
     if offset.length() > 0.04:
       body.rotation.y = lerp_angle(body.rotation.y, _yaw_to(offset), minf(1.0, delta * 6.0))
+  recovery_hold = maxf(0.0, recovery_hold - delta)
+  if state == "final_chase" and recovery_hold == 0.0:
+    repath_clock += delta
+    if repath_clock >= repath_interval:
+      repath_clock = 0.0
+      _repath(game.cart.global_position)
   var old := body.global_position
   var blocked_by_player := false
-  if state == "chasing" and player_visible and not _in_refuge() and not memory.history.is_empty():
+  if (state == "final_chase" or state == "chasing" and player_visible and not _in_refuge()) and not memory.history.is_empty():
     if _motion_near_player(old, old + desired * delta, _capture_radius()) and _has_line_of_sight():
       capture()
       desired = Vector3.ZERO
   elif state == "approaching" and _motion_near_player(old, old + desired * delta, 1.75):
     blocked_by_player = true
     desired = Vector3.ZERO
+  if navigating and not desired.is_zero_approx() and blocked_clock > 0.25 and state != "grace":
+    desired = _steer(desired, delta)
   body.velocity = Vector3(desired.x, body.velocity.y - 9.8 * delta, desired.z)
   body.move_and_slide()
   var displacement := body.global_position - old
   var travelled := Vector2(displacement.x, displacement.z).length()
   golem.set_footsteps_enabled(travelled > 0.001 and navigating)
-  if state == "patrol":
-    if desired.length() > 0.1 and travelled < 0.002:
-      blocked_clock += delta
-      if blocked_clock > 1.0:
-        patrol_recovering = true
-        _next_patrol_route()
-        blocked_clock = 0.0
-    else:
-      blocked_clock = 0.0
+  if navigating and state not in ["approaching", "grace"]:
+    _recover_if_stalled(delta)
+  if state == "retreating" and body.global_position.distance_to(game.cart.global_position) >= RETREAT_CLEARANCE:
+    _finish_retreat()
   if state in ["trial", "reward", "attacking"]:
     var toward_player: Vector3 = game.get_view_camera().global_position - body.global_position
     body.rotation.y = lerp_angle(body.rotation.y, _yaw_to(toward_player), minf(1.0, delta * 4.0))
@@ -340,31 +399,110 @@ func _physics_process(delta: float) -> void:
     remaining.y = 0
     if remaining.length() < 0.3:
       begin_trial()
-    elif (desired.length() > 0.1 or blocked_by_player) and travelled < 0.002:
+    elif (desired.length() > 0.1 or blocked_by_player or path_finished) and travelled < 0.002:
       blocked_clock += delta
       if blocked_clock > 0.7:
         # Never fall back through the seated player. Try the other side,
         # then conduct the same trial from the last safe nearby position.
         if approach_attempt == 0:
           approach_attempt = 1
-          approach_offset = -1.9
-          _repath(approach_target)
+          approach_target = _viewer_front_position()
+          _repath(approach_target, chase_path[path_index] if path_index < chase_path.size() else approach_target)
         else:
           begin_trial()
         blocked_clock = 0.0
     else:
       blocked_clock = 0.0
 
+func _steer(desired: Vector3, delta: float) -> Vector3:
+  var probe := desired.normalized() * maxf(0.16, desired.length() * delta)
+  var collision := KinematicCollision3D.new()
+  if not body.test_move(body.global_transform, probe, collision, 0.002) or absf(collision.get_normal().y) > 0.55:
+    return desired
+  for angle in [0.55, 1.05, 1.48, -0.55, -1.05, -1.48]:
+    var alternative := desired.rotated(Vector3.UP, angle * avoidance_side)
+    if not body.test_move(body.global_transform, alternative.normalized() * probe.length(), null, 0.002):
+      return alternative
+  return desired # Let the character body slide along the collision surface.
+
+func _try_local_bypass() -> bool:
+  if path_index >= chase_path.size() - 3:
+    return false
+  var start := body.global_position
+  var next := chase_path[path_index]
+  var ahead := next - start
+  ahead.y = 0.0
+  if ahead.length() < 0.05:
+    return false
+
+  var end_index := path_index + 1
+  while end_index < chase_path.size() - 1 and start.distance_to(chase_path[end_index]) < 2.8:
+    end_index += 1
+  var end := chase_path[end_index]
+  end.y = start.y
+  var tangent := end - next
+  tangent.y = 0.0
+  var side := Vector3.UP.cross(tangent.normalized())
+  for width in [0.65, 0.85, 1.10, 1.40, 1.75]:
+    for direction in [avoidance_side, -avoidance_side]:
+      var offset: Vector3 = side * float(width) * float(direction)
+      var corner := start + offset
+      var parallel := end + offset
+      if not _segment_clear(start, corner) or not _segment_clear(corner, parallel) or not _segment_clear(parallel, end):
+        continue
+      var rest := chase_path.slice(end_index)
+      chase_path = PackedVector3Array([corner, parallel])
+      chase_path.append_array(rest)
+      path_index = 0
+      path_finished = false
+      return true
+  return false
+
+func _segment_clear(from: Vector3, to: Vector3) -> bool:
+  var pose := body.global_transform
+  pose.origin = from + Vector3.UP * 0.18
+  return not body.test_move(pose, to - from, null, 0.002)
+
+func _recover_if_stalled(delta: float) -> void:
+  var waypoint: Vector3 = chase_path[path_index] if path_index < chase_path.size() else route_destination
+  var offset := waypoint - body.global_position
+  offset.y = 0.0
+  var distance := offset.length()
+  if not waypoint.is_equal_approx(watched_waypoint) or distance < best_waypoint_distance - MIN_PROGRESS:
+    watched_waypoint = waypoint
+    best_waypoint_distance = distance
+    blocked_clock = 0.0
+    return
+  if path_finished and state not in ["retreating", "final_chase"]:
+    return
+  blocked_clock += delta
+  if blocked_clock < STUCK_SECONDS:
+    return
+  blocked_clock = 0.0
+  recovery_tries += 1
+  avoidance_side *= -1.0
+  recovery_hold = 1.25
+  if _try_local_bypass():
+    recovery_hold = 3.0
+    return
+  if state in ["patrol", "grace"] or state == "searching" and recovery_tries > 1:
+    patrol_recovering = true
+    _next_patrol_route()
+  else:
+    var obstruction: Vector3 = chase_path[path_index] if path_index < chase_path.size() else route_destination
+    _repath(route_destination, obstruction)
+    if chase_path.is_empty() and state == "retreating":
+      _retreat()
+
 func _update_hunt(delta: float) -> void:
-  if release_remaining > 0.0:
-    release_remaining = maxf(0.0, release_remaining - delta)
-    if release_remaining == 0.0 and search_after_release:
-      search_after_release = false
-      _start_search()
-    else:
-      if path_finished:
-        _next_patrol_route()
-      return
+  if _passive():
+    if state != "patrol":
+      _return_to_patrol()
+    elif path_finished:
+      _next_patrol_route()
+    return
+  if recovery_hold > 0.0:
+    return
   var hidden := _in_refuge()
   if hidden and state in ["suspicious", "chasing"]:
     _start_search()
@@ -372,7 +510,6 @@ func _update_hunt(delta: float) -> void:
     _next_patrol_route()
   if state == "searching" and state_elapsed >= SEARCH_TIME:
     tension.stop()
-    release_remaining = 3.0
     _return_to_patrol()
     return
   repath_clock += delta
@@ -380,6 +517,11 @@ func _update_hunt(delta: float) -> void:
     return
   repath_clock = 0.0
   var distance := body.global_position.distance_to(game.cart.global_position)
+  if final_unlocked and not final_resolved and game.current_node == game.layout.exit and not game.moving:
+    player_visible = _has_line_of_sight()
+    _set_state("chasing")
+    _repath(game.cart.global_position)
+    return
   player_visible = distance <= NOTICE_RANGE and not hidden and _has_line_of_sight()
   if not player_visible:
     if state in ["suspicious", "chasing"]:
@@ -410,39 +552,33 @@ func _start_search() -> void:
   _set_state("searching")
   _repath(last_seen)
 
-func _repath(destination: Vector3) -> void:
-  chase_path = navigator.find_path(game.to_local(body.global_position), game.to_local(destination))
+func _repath(destination: Vector3, obstruction := Vector3.INF) -> void:
+  route_destination = destination
+  var from: Vector3 = game.to_local(body.global_position)
+  var to: Vector3 = game.to_local(destination)
+  chase_path = navigator.find_path(from, to) if obstruction == Vector3.INF else navigator.detour(from, to, game.to_local(obstruction))
   for i in range(chase_path.size()):
     chase_path[i] = game.to_global(chase_path[i])
-  if state == "approaching":
-    var base_path := chase_path.duplicate()
-    for i in range(chase_path.size()):
-      var before := base_path[maxi(0, i - 1)]
-      var after := base_path[mini(base_path.size() - 1, i + 1)]
-      var direction := (after - before).normalized()
-      var side := Vector3(-direction.z, 0, direction.x)
-      var passed: float = (chase_path[i] - game.cart.global_position).dot((destination - game.cart.global_position).normalized())
-      var lateral := sqrt(maxf(0.0, approach_offset * approach_offset - passed * passed))
-      chase_path[i] += side * signf(approach_offset) * lateral
-    chase_path.append(destination)
   path_index = 0
   if chase_path.size() > 1 and body.global_position.distance_to(chase_path[0]) < 0.65:
     path_index = 1
   path_finished = chase_path.is_empty()
 
 func capture() -> void:
-  if state != "chasing":
+  if state not in ["chasing", "final_chase"] or _passive():
     return
-  resume_speed = game.requested_speed
+  if not final_resolved:
+    final_trial = final_unlocked
+    if not final_trial:
+      early_requested = true
   golem.stop_sounds()
   golem.set_chasing(false)
   tension.stop()
   _set_state("braking")
-  game._set_status("Хранитель снова догнал вас. Плавная остановка…" if last_chance else "Хранитель догнал вагонетку. Приготовьтесь вспомнить порядок кристаллов.")
+  game._set_status("Хранитель снова догнал вас. Плавная остановка…" if final_resolved else "Хранитель догнал вагонетку. Приготовьтесь вспомнить порядок кристаллов.")
 
 func _prepare_approach() -> void:
   approach_target = _viewer_front_position()
-  approach_offset = 1.9
   approach_attempt = 0
   golem.play_state("walk")
   _set_state("approaching")
@@ -480,7 +616,7 @@ func begin_trial() -> void:
   for id in game.layout.ore:
     var ore: Array = game.layout.ore[id]
     palette.append({"id": id, "name": ore[0], "color": ore[2]})
-  memory.start_trial(palette)
+  memory.start_trial(palette, -1, 3 if final_trial else 1)
   _set_state("trial")
   _show_options()
   game._set_status("Хват — взять кристалл · отпустите над светящимся кольцом" if game.xr_active else "1–5 / ЛКМ — выбрать · E / Пробел — ответить")
@@ -576,6 +712,12 @@ func submit_answer(index: int) -> void:
     delivery_zone.material_override = game._mat(Color("83ed9b"), 0.15, true)
   trial_label.text = "Кристалл принят"
   if memory.completed:
+    if final_trial:
+      final_resolved = true
+      grant_grace = true
+    elif not early_completed:
+      early_completed = true
+      game.donate_crystal(memory.current_options[index].name)
     reward()
 
 func reward() -> void:
@@ -585,9 +727,10 @@ func reward() -> void:
 func fail(reason: String) -> void:
   if state != "trial":
     return
-  last_chance = true
-  game._plan_escape()
-  game._set_status("%s. Последний шанс: доберитесь до выхода." % reason)
+  if final_trial:
+    final_resolved = true
+    grant_grace = false
+  game._set_status(reason + ". Хранитель отходит.")
   _release_player()
 
 func _release_player() -> void:
@@ -596,14 +739,16 @@ func _release_player() -> void:
   tension.stop()
   transferring = false
   player_visible = false
-  release_remaining = RELEASE_TIME
-  search_after_release = last_chance
   last_seen = game.cart.global_position
+  if final_resolved:
+    game._plan_escape()
   _retreat()
   if game.moving:
-    game.requested_speed = resume_speed
+    game.requested_speed = 0.0
 
 func _defeat(reason: String) -> void:
+  if state != "braking" or not final_resolved:
+    return
   _clear_choices()
   tension.stop()
   golem.set_chasing(false)
@@ -621,7 +766,7 @@ func escape() -> void:
   _set_state("escaped")
 
 func blocks_controls() -> bool:
-  return state in ["braking", "approaching", "trial", "reward", "attacking", "defeat"]
+  return state in ["braking", "approaching", "trial", "reward", "attacking", "defeat"] or state == "retreating"
 
 func freezes_cart() -> bool:
   return blocks_controls() and state != "braking"

@@ -26,6 +26,23 @@ func find_path(from: Vector3, to: Vector3) -> PackedVector3Array:
     return PackedVector3Array()
   return graph.get_point_path(graph.get_closest_point(from), graph.get_closest_point(to))
 
+func detour(from: Vector3, to: Vector3, obstruction: Vector3) -> PackedVector3Array:
+  var start := graph.get_closest_point(from)
+  var blocked := graph.get_closest_point(obstruction)
+  if start < 0 or blocked < 0:
+    return PackedVector3Array()
+  if start != blocked and graph.are_points_connected(start, blocked):
+    graph.disconnect_points(start, blocked)
+    var alternative := find_path(from, to)
+    graph.connect_points(start, blocked)
+    if not alternative.is_empty():
+      return alternative
+  var neighbors := graph.get_point_connections(start)
+  for neighbor in neighbors:
+    if neighbor != blocked:
+      return PackedVector3Array([graph.get_point_position(neighbor)])
+  return find_path(from, to)
+
 static func length(path: PackedVector3Array) -> float:
   var result := 0.0
   for i in range(1, path.size()):

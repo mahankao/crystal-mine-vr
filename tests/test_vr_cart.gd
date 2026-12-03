@@ -66,6 +66,7 @@ func _run() -> void:
   game.xr_menu = menu
   game.xr_hud = Label3D.new()
   rig.head.add_child(game.xr_hud)
+  game.guardian.early_requested = true
   game.guardian.begin_trial()
   var guardian = game.guardian
   var answer: int = guardian.memory.options().find(guardian.memory.history[0])
@@ -85,7 +86,7 @@ func _run() -> void:
     rig._on_button_released("grip_click", rig.right_hand)
     check(guardian.state == "reward" and guardian.trial_label.text == "Кристалл принят", "Single release advances the trial and shows confirmation")
     guardian.advance(1.1)
-    check(guardian.state == "patrol" and game.crystals == 1, "Golem releases the cart and preserves mining progress")
+    check(guardian.state == "retreating" and guardian.early_completed and game.crystals == 0, "One physical delivery is recorded and the golem retreats")
   guardian._fade_to(1.0)
   game._toggle_pause()
   var fade_material: StandardMaterial3D = guardian.vr_fade.material_override
@@ -95,7 +96,9 @@ func _run() -> void:
   check(game.get_node("DesktopHUD").layer > guardian.fade.get_parent().layer, "Desktop pause menu renders above the world fade")
   game._toggle_pause()
   check(is_equal_approx(fade_material.albedo_color.a, 1.0), "Pause preserves fade opacity")
-  game.crystals = game.CRYSTAL_GOAL
+  game.crystals = game.crystal_goal
+  guardian.final_resolved = true
+  guardian._set_state("grace")
   game.current_node = game.layout.exit
   game._arrive()
   check(game.finished and guardian.state == "escaped", "Victory reaches the terminal state")

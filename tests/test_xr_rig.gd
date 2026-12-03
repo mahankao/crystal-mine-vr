@@ -81,6 +81,17 @@ func run() -> void:
 	rig.position = Vector3.ZERO
 	rig.rotation.y = 0.0
 	rig.head.transform = Transform3D.IDENTITY
+	var menu = load("res://scripts/cart_menu.gd").new()
+	root.add_child(menu)
+	var presses: Array[int] = []
+	menu.pause_requested.connect(func(): presses.append(0))
+	menu.center_requested.connect(func(): presses.append(1))
+	check(menu.position.y < -0.39, "Menu controls appear below the gameplay HUD")
+	for i in range(2):
+		var aim: Vector3 = menu.buttons[i].global_position
+		check(menu.click(Vector3.ZERO, aim.normalized(), 2.0), "Controller ray hits lower button")
+	check(presses == [0, 1], "Both lower controls retain their original actions")
+	menu.queue_free()
 	var target := Node3D.new()
 	target.set_meta("guardian_choice", 3)
 	world.add_child(target)
