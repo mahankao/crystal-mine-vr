@@ -25,6 +25,8 @@ func run() -> void:
 		var face_buttons := ["x", "y"] if hand == "left" else ["a", "b"]
 		var expected := {
 			"thumbstick": "primary",
+			"grip/pose": "default_pose",
+			"aim/pose": "aim_pose",
 			"thumbstick/click": "route_straight",
 			"trigger/value": "trigger_click",
 			"squeeze/value": "grip_click",
@@ -53,6 +55,31 @@ func run() -> void:
 	world.rotation.y = 0.0
 	rig._process(0.016)
 	rig.head.transform = Transform3D.IDENTITY
+	rig.head.position = Vector3(1.0, 0.9, -0.5)
+	var tracked_transform: Transform3D = rig.head.transform
+	rig.center_player()
+	check(world.to_local(rig.head.global_position).is_equal_approx(rig.SEAT), "Centering places the head at the seat")
+	rig.center_player()
+	check(rig.head.transform == tracked_transform and world.to_local(rig.head.global_position).is_equal_approx(rig.SEAT), "Repeated centering preserves the tracked pose")
+	world.rotate_y(1.5)
+	world.position += Vector3(3.0, 0.6, 2.0)
+	rig._process(0.016)
+	rig._stabilize_seat(1.0)
+	var seated: Vector3 = world.to_local(rig.head.global_position)
+	check(seated.is_equal_approx(rig.SEAT), "Yaw and elevation keep a calibrated player centered")
+	rig.head.position += Vector3(1.0, 0, 0)
+	rig._stabilize_seat(2.0)
+	var seat_offset := (world.to_local(rig.head.global_position) - Vector3(rig.SEAT)).abs()
+	check(seat_offset.is_equal_approx(seat_offset.min(rig.SEAT_RANGE + Vector3.ONE * 0.001)), "Room-scale drift is corrected inside the cart")
+	var before_center: Vector3 = rig.head.global_position
+	rig.center_player()
+	check(rig.head.global_position.is_equal_approx(before_center), "Manual centering starts without a jump")
+	rig._stabilize_seat(2.0)
+	check(world.to_local(rig.head.global_position).is_equal_approx(rig.SEAT), "Manual centering settles at the seat")
+	world.rotation.y = 0.0
+	rig.position = Vector3.ZERO
+	rig.rotation.y = 0.0
+	rig.head.transform = Transform3D.IDENTITY
 	var target := Node3D.new()
 	target.set_meta("guardian_choice", 3)
 	world.add_child(target)
@@ -66,6 +93,11 @@ func run() -> void:
 	body.add_child(collision)
 	var targets: Array[Node3D] = [target]
 	rig.set_trial_targets(targets)
+	var player_guard := StaticBody3D.new()
+	player_guard.collision_layer = 32
+	world.add_child(player_guard)
+	player_guard.position.z = -1.0
+	player_guard.add_child(collision.duplicate())
 	rig.choice_requested.connect(func(index: int): choices.append(index))
 	await physics_frame
 	await physics_frame
@@ -76,7 +108,7 @@ func run() -> void:
 	check(rig._held == target, "Squeeze grabs pointed crystal")
 	var delivery := Node3D.new()
 	world.add_child(delivery)
-	delivery.position = target.position
+	delivery.global_position = rig._held_position() + Vector3.UP * 0.13
 	rig.set_delivery_target(delivery)
 	rig._on_button_released("grip_click", rig.right_hand)
 	check(choices == [3, 3], "Release by offering target confirms crystal")

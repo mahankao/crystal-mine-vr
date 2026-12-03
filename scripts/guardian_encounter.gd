@@ -39,6 +39,7 @@ var resume_speed := 0.0
 var body: CharacterBody3D
 var golem: Node3D
 var offering: Marker3D
+var delivery_zone: MeshInstance3D
 var tension: AudioStreamPlayer3D
 var chase_path := PackedVector3Array()
 var path_index := 0
@@ -256,15 +257,16 @@ func advance(delta: float) -> void:
     var proximity := 1.0 - smoothstep(3.0, NOTICE_RANGE, distance)
     tension.volume_db = move_toward(tension.volume_db, lerpf(-42.0, -12.0, proximity), delta * 30.0)
   if state == "trial":
-    memory.tick(delta)
-    if memory.failed:
-      fail("Время истекло")
-      return
     if transferring:
       transfer_clock -= delta
       if transfer_clock <= 0.0:
         transferring = false
         _show_options()
+      return
+    memory.tick(delta)
+    if memory.failed:
+      fail("Время истекло")
+      return
     _update_trial_label()
   elif state == "reward" and state_elapsed >= 1.0:
     _release_player()
@@ -481,7 +483,7 @@ func begin_trial() -> void:
   memory.start_trial(palette)
   _set_state("trial")
   _show_options()
-  game._set_status("Луч и триггер — ответ · хват и отпускание у голема — передать" if game.xr_active else "1–5 / ЛКМ — выбрать · E / Пробел — ответить")
+  game._set_status("Хват — взять кристалл · отпустите над светящимся кольцом" if game.xr_active else "1–5 / ЛКМ — выбрать · E / Пробел — ответить")
 
 func _show_options() -> void:
   _clear_choices()
@@ -495,7 +497,7 @@ func _show_options() -> void:
   forward = forward.normalized()
   trial_root.global_position = camera.global_position + forward * 1.15 - Vector3.UP * 0.25
   trial_root.rotation.y = atan2(-forward.x, -forward.z)
-  trial_label = _label("", Vector3(0, 0.85, 0), 0.0018)
+  trial_label = _label("", Vector3(0, 0.60, 0), 0.0015)
   trial_root.add_child(trial_label)
   var options: Array = memory.options()
   for i in range(options.size()):
@@ -526,7 +528,19 @@ func _show_options() -> void:
   select_choice(0)
   if game.xr_active:
     game.xr_rig.set_trial_targets(choices)
-    game.xr_rig.set_delivery_target(offering)
+    # The golem's body can remain across the rails. Its receiving ring stays
+    # within reach of the seated player even when the approach was obstructed.
+    delivery_zone = MeshInstance3D.new()
+    var ring := TorusMesh.new()
+    ring.inner_radius = 0.14
+    ring.outer_radius = 0.19
+    delivery_zone.mesh = ring
+    delivery_zone.material_override = game._mat(Color("e9b86b"), 0.15, true)
+    trial_root.add_child(delivery_zone)
+    delivery_zone.position = Vector3(0, -0.02, 0.67)
+    var prompt := _label("Передать", Vector3(0, -0.11, 0), 0.0009)
+    delivery_zone.add_child(prompt)
+    game.xr_rig.set_delivery_target(delivery_zone)
   _update_trial_label()
 
 func select_choice(index: int) -> void:
@@ -540,20 +554,24 @@ func submit_answer(index: int) -> void:
   if state != "trial" or transferring:
     return
   var offered: Node3D = choices[index] if index >= 0 and index < choices.size() else null
+  if not is_instance_valid(offered):
+    return
   if not memory.answer(index):
     fail("Неверный кристалл")
     return
   if game.xr_active:
-    game.xr_rig.set_trial_targets([])
+    game.xr_rig.set_trial_targets()
   transferring = true
   transfer_clock = 0.55
   if is_instance_valid(offered):
     create_tween().tween_property(offered, "global_position", offering.global_position, 0.45)
+  if is_instance_valid(delivery_zone):
+    delivery_zone.material_override = game._mat(Color("83ed9b"), 0.15, true)
+  trial_label.text = "Кристалл принят"
   if memory.completed:
     reward()
 
 func reward() -> void:
-  _clear_choices()
   _set_state("reward")
   game._set_status("Ответы верны. Хранитель отпускает вас.")
 
@@ -633,9 +651,12 @@ func _perform_mouse_pick(position: Vector2) -> void:
 func _clear_choices() -> void:
   pending_mouse = false
   if game != null and game.xr_active:
-    game.xr_rig.set_trial_targets([])
+    game.xr_rig.set_trial_targets()
+    game.xr_rig.set_delivery_target(null)
+  delivery_zone = null
   choices.clear()
   if is_instance_valid(trial_root):
+    trial_root.hide()
     trial_root.queue_free()
   trial_root = null
 

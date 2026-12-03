@@ -10,13 +10,22 @@ signal select_requested(ray_origin: Vector3, ray_direction: Vector3)
 
 @export var comfort_keep_world_heading := true
 @export var pointer_distance := 7.0
-@export var delivery_distance := 0.8
+@export var delivery_distance := 0.24
 @export var stick_threshold := 0.65
 
 @onready var head: XRCamera3D = $Head
 @onready var left_hand: XRController3D = $LeftHand
 @onready var right_hand: XRController3D = $RightHand
 
+const SEAT := Vector3(0, 1.63, 0.63)
+const SEAT_RANGE := Vector3(0.42, 0.30, 0.31)
+var cart_controls: Node3D
+var menu: Node3D
+var gameplay_paused := false
+var _seat_initialized := false
+var _seated_tracking_origin := Vector3.ZERO
+var _seat_correction := Vector3.ZERO
+var _grip_poses := {}
 var active := false
 var _heading := 0.0
 var _targets: Array[Node3D] = []
@@ -28,11 +37,17 @@ var _held_transform := Transform3D.IDENTITY
 var _pending_inputs: Array[Dictionary] = []
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	process_priority = 20
 	for hand in [left_hand, right_hand]:
 		hand.button_pressed.connect(_on_button_pressed.bind(hand))
 		hand.button_released.connect(_on_button_released.bind(hand))
 		_make_pointer(hand)
+		var grip_pose := XRController3D.new()
+		grip_pose.tracker = hand.tracker
+		grip_pose.pose = &"default"
+		add_child(grip_pose)
+		_grip_poses[hand] = grip_pose
 	set_process(false)
 	set_physics_process(false)
 
@@ -58,28 +73,75 @@ func try_initialize() -> bool:
 func get_view_camera() -> Camera3D:
 	return head
 
-func set_trial_targets(targets: Array[Node3D]) -> void:
+func set_trial_targets(targets: Array[Node3D] = []) -> void:
 	_restore_held()
 	_targets = targets.duplicate()
 
 func set_delivery_target(target: Node3D) -> void:
 	_delivery_target = target
 
-func _process(_delta: float) -> void:
+func set_gameplay_paused(value: bool) -> void:
+	gameplay_paused = value
+	_pending_inputs.clear()
+	_sticks_armed = {"left": false, "right": false}
+	if is_instance_valid(cart_controls):
+		cart_controls.release()
+
+func _grip_position(hand: XRController3D) -> Vector3:
+	var grip_pose: XRController3D = _grip_poses[hand]
+	return grip_pose.global_position if grip_pose.get_is_active() else hand.global_position
+
+func center_player() -> void:
+	_restore_held()
+	if is_instance_valid(cart_controls) and cart_controls.held >= 0:
+		cart_controls.release()
+	_seated_tracking_origin = head.position
+	var centered := SEAT - basis * _seated_tracking_origin
+	if _seat_initialized:
+		_seat_correction = position - centered
+	else:
+		position = centered
+		_seat_initialized = true
+
+func _stabilize_seat(delta: float) -> void:
+	# Counter-rotate about the seated tracking position, even when the room
+	# origin is far away. Keep comfort correction separate from calibration.
+	var offset := basis * (head.position - _seated_tracking_origin)
+	var bounded := offset.clamp(-SEAT_RANGE, SEAT_RANGE)
+	_seat_correction = _seat_correction.lerp(bounded - offset, 1.0 - exp(-delta * 9.0))
+	position = SEAT - basis * _seated_tracking_origin + _seat_correction
+
+func _held_position() -> Vector3:
+	return _grip_position(_holding_hand) - _holding_hand.global_basis.z * 0.12
+
+func _process(delta: float) -> void:
 	if comfort_keep_world_heading:
 		# Counter only the vehicle yaw, never the tracked local HMD pose.
 		rotation.y = _heading - get_parent_node_3d().global_rotation.y
+	if active and XRServer.get_hmd_transform().origin.length_squared() > 0.0001:
+		if not _seat_initialized:
+			center_player()
+		_stabilize_seat(delta)
 	for hand in [left_hand, right_hand]:
 		hand.visible = hand.get_is_active()
 		if not hand.get_is_active():
+			if is_instance_valid(cart_controls) and hand == cart_controls.hand:
+				cart_controls.release()
 			if hand == _holding_hand:
 				_restore_held()
 			continue
 		var key := "left" if hand == left_hand else "right"
 		var stick: Vector2 = hand.get_vector2("primary")
-		_handle_stick(key, stick)
-	if is_instance_valid(_held) and is_instance_valid(_holding_hand):
-		_held.global_position = _holding_hand.global_position - _holding_hand.global_basis.z * 0.18
+		if not gameplay_paused:
+			if is_instance_valid(cart_controls) and hand == cart_controls.hand:
+				_sticks_armed[key] = false
+				cart_controls.move_grip(_grip_position(hand), delta)
+			else:
+				_handle_stick(key, stick)
+	if is_instance_valid(menu):
+		menu.update_hover(left_hand, right_hand, pointer_distance)
+	if not gameplay_paused and is_instance_valid(_held) and is_instance_valid(_holding_hand):
+		_held.global_position = _held_position()
 
 func _handle_stick(key: String, stick: Vector2) -> void:
 	if stick.length() < 0.25:
@@ -102,12 +164,21 @@ func _physics_process(_delta: float) -> void:
 		if not hand.get_is_active():
 			continue
 		if input["grab"]:
-			_grab(hand)
+			if not gameplay_paused:
+				_grab(hand)
 		else:
 			_select(hand)
 
 func _on_button_pressed(action: String, hand: XRController3D) -> void:
 	if not active:
+		return
+	if action in ["trigger_click", "select_button"]:
+		if is_instance_valid(menu) and menu.click(hand.global_position, -hand.global_basis.z, pointer_distance):
+			return
+		if not gameplay_paused:
+			_pending_inputs.append({"hand": hand, "grab": false})
+		return
+	if gameplay_paused:
 		return
 	match action:
 		"ax_button":
@@ -116,8 +187,6 @@ func _on_button_pressed(action: String, hand: XRController3D) -> void:
 			route_step_requested.emit(0)
 		"by_button":
 			mine_requested.emit()
-		"trigger_click", "select_button":
-			_pending_inputs.append({"hand": hand, "grab": false})
 		"grip_click":
 			_pending_inputs.append({"hand": hand, "grab": true})
 
@@ -126,15 +195,19 @@ func _on_button_released(action: String, hand: XRController3D) -> void:
 		return
 	# A fast press/release can both arrive before the next physics tick.
 	_pending_inputs = _pending_inputs.filter(func(input: Dictionary): return input["hand"] != hand or not input["grab"])
+	if is_instance_valid(cart_controls) and hand == cart_controls.hand:
+		cart_controls.release()
 	if hand != _holding_hand or not is_instance_valid(_held):
 		return
 	var index := int(_held.get_meta("guardian_choice", -1))
-	var delivered := is_instance_valid(_delivery_target) and _held.global_position.distance_to(_delivery_target.global_position) <= delivery_distance
+	var delivered := not gameplay_paused and is_instance_valid(_delivery_target) and (_held_position() + Vector3.UP * 0.13).distance_to(_delivery_target.global_position) <= delivery_distance
 	_restore_held()
 	if delivered and index >= 0:
 		choice_requested.emit(index)
 
 func _select(hand: XRController3D) -> void:
+	if gameplay_paused or is_instance_valid(_held):
+		return
 	var ray_origin := hand.global_position
 	var ray_direction := -hand.global_basis.z.normalized()
 	select_requested.emit(ray_origin, ray_direction)
@@ -144,6 +217,8 @@ func _select(hand: XRController3D) -> void:
 
 func _pointed_target(hand: XRController3D) -> Node3D:
 	var query := PhysicsRayQueryParameters3D.create(hand.global_position, hand.global_position - hand.global_basis.z * pointer_distance)
+	# The guardian's player guard encloses the seated player and blocks its own AI only.
+	query.collision_mask &= ~32
 	query.collide_with_areas = true
 	var hit := get_world_3d().direct_space_state.intersect_ray(query)
 	if hit.is_empty():
@@ -158,20 +233,27 @@ func _pointed_target(hand: XRController3D) -> Node3D:
 func _grab(hand: XRController3D) -> void:
 	if is_instance_valid(_held):
 		return
+	if _targets.is_empty() and is_instance_valid(cart_controls) and cart_controls.try_grab(hand, _grip_position(hand)):
+		return
 	var target := _pointed_target(hand)
 	if target == null:
+		var nearest := 0.28
 		for candidate in _targets:
-			if is_instance_valid(candidate) and candidate.has_meta("guardian_choice") and candidate.global_position.distance_to(hand.global_position) < 0.3:
+			if not is_instance_valid(candidate) or not candidate.has_meta("guardian_choice"):
+				continue
+			var distance := candidate.to_global(Vector3.UP * 0.17).distance_to(_grip_position(hand))
+			if distance < nearest:
 				target = candidate
-				break
+				nearest = distance
 	if target != null:
 		_held = target
-		_held_transform = target.global_transform
+		_held_transform = target.transform
 		_holding_hand = hand
+		_held.global_position = _held_position()
 
 func _restore_held() -> void:
 	if is_instance_valid(_held):
-		_held.global_transform = _held_transform
+		_held.transform = _held_transform
 	_held = null
 	_holding_hand = null
 

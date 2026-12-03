@@ -56,6 +56,10 @@ var xr_active := false
 var xr_hud: Label3D
 var inventory: RichTextLabel
 var hud_panel: PanelContainer
+var desktop_menu: VBoxContainer
+var desktop_menu_button: Button
+var xr_menu: Node3D
+var cart_controls: Node3D
 var support_bodies: Array[StaticBody3D] = []
 var safety_opacity := 0.0
 
@@ -97,6 +101,8 @@ func _ready() -> void:
   _arrive()
 
 func _process(delta: float) -> void:
+  if get_tree().paused:
+    return
   if is_instance_valid(guardian):
     guardian.advance(delta)
   if not finished:
@@ -141,7 +147,7 @@ func _process(delta: float) -> void:
     var next_head := next_pose * cart.global_transform.affine_inverse() * view.global_transform
     if xr_active and xr_rig.comfort_keep_world_heading:
       next_head = view.global_transform
-      next_head.origin += next_pose * xr_rig.position - xr_rig.global_position
+      next_head.origin += next_pose * xr_rig.SEAT - cart.to_global(xr_rig.SEAT)
     if _support_sweep(cart.global_transform, next_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25) or _support_sweep(view.global_transform, next_head, Vector3.ONE * 0.2):
       speed = 0.0
       requested_speed = 0.0
@@ -335,7 +341,7 @@ func _start_route(destination: int) -> void:
 
 func _ride_controls() -> String:
   if xr_active:
-    return "Стик вперёд / назад — скорость · A/X — ехать · B/Y — добыть"
+    return "Рычаги «Ход» и «Тормоз» · стик — скорость и путь · B/Y — добыть"
   return "W / S — скорость · B — стоп · A / Q / D — путь · E — добыть"
 
 func _adjust_speed(step: int) -> void:
@@ -346,6 +352,18 @@ func _adjust_speed(step: int) -> void:
       _depart()
     return
   requested_speed = clampf(requested_speed + step * (SPEED / 4.0), 0.0, SPEED)
+
+func _apply_lever_drive() -> void:
+  if moving:
+    _adjust_speed(1)
+  else:
+    _depart()
+    if moving:
+      requested_speed = SPEED / 4.0
+
+func _apply_lever_brake(amount: float) -> void:
+  if not finished and moving and not guardian.blocks_controls():
+    requested_speed = minf(requested_speed, SPEED * (1.0 - amount))
 
 func _support_sweep(from: Transform3D, to: Transform3D, half_size: Vector3, center := Vector3.ZERO) -> bool:
   var start := from * center
@@ -392,7 +410,8 @@ func _arrive() -> void:
     if crystals >= CRYSTAL_GOAL or guardian.last_chance:
       finished = true
       guardian.escape()
-      _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м" % [crystals, total_distance])
+      var restart := "A / X — новая поездка" if xr_active else "R — новая поездка"
+      _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м\n%s" % [crystals, total_distance, restart])
     else:
       _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
   elif current_node in layout.ore:
@@ -489,6 +508,7 @@ func _make_ore() -> void:
 func _make_ui() -> void:
   var layer := CanvasLayer.new()
   layer.name = "DesktopHUD"
+  layer.process_mode = Node.PROCESS_MODE_ALWAYS
   add_child(layer)
   var panel := PanelContainer.new()
   hud_panel = panel
@@ -532,6 +552,43 @@ func _make_ui() -> void:
   legend.add_theme_font_size_override("font_size", 14)
   legend.add_theme_color_override("font_color", Color("829397"))
   stack.add_child(legend)
+  desktop_menu_button = Button.new()
+  desktop_menu_button.text = "Меню"
+  desktop_menu_button.pressed.connect(_toggle_pause)
+  stack.add_child(desktop_menu_button)
+  desktop_menu = VBoxContainer.new()
+  stack.add_child(desktop_menu)
+  desktop_menu.hide()
+  var instructions := Label.new()
+  instructions.text = "Соберите 9 кристаллов и найдите выход.\nW / S — скорость, B — тормоз, A / Q / D — выбор пути.\nE — добыть на остановке. У Хранителя выберите кристалл и нажмите E."
+  desktop_menu.add_child(instructions)
+  var resume := Button.new()
+  resume.text = "Продолжить игру"
+  resume.pressed.connect(_toggle_pause)
+  desktop_menu.add_child(resume)
+  var center := Button.new()
+  center.text = "Центрирование"
+  center.pressed.connect(_center_player)
+  desktop_menu.add_child(center)
+
+func _toggle_pause() -> void:
+  var paused := not get_tree().paused
+  get_tree().paused = paused
+  xr_rig.set_gameplay_paused(paused)
+  desktop_menu.visible = paused
+  desktop_menu_button.visible = not paused
+  $DesktopHUD.layer = 101 if paused else 1
+  guardian.vr_defeat.visible = not paused and guardian.state == "defeat"
+  if xr_active:
+    xr_menu.set_paused(paused)
+    xr_hud.visible = not paused and guardian.state not in ["trial", "attacking", "defeat"]
+  hud_panel.offset_top = -maxf(178.0, hud_panel.get_child(0).get_combined_minimum_size().y + 20.0)
+
+func _center_player() -> void:
+  if xr_active:
+    xr_rig.center_player()
+  else:
+    camera.rotation = Vector3.ZERO
 
 func _update_ui() -> void:
   hud.text = "КРИСТАЛЬНАЯ ШАХТА     %d / %d кристаллов     %.0f м     %02d:%02d" % [crystals, CRYSTAL_GOAL, total_distance, int(elapsed) / 60, int(elapsed) % 60]
@@ -585,6 +642,7 @@ func _make_xr_rig() -> void:
   xr_rig = preload("res://scenes/XRRig.tscn").instantiate()
   xr_rig.position = Vector3(0, 0.45, 0.63)
   cart.add_child(xr_rig)
+  xr_rig.cart_controls = cart_controls
   xr_active = xr_rig.try_initialize()
   xr_rig.depart_requested.connect(_xr_depart)
   xr_rig.route_step_requested.connect(_select_route)
@@ -602,9 +660,14 @@ func _make_xr_rig() -> void:
     xr_hud.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
     xr_hud.position = Vector3(0, -0.39, -0.95)
     get_view_camera().add_child(xr_hud)
+    xr_menu = preload("res://scripts/cart_menu.gd").new()
+    get_view_camera().add_child(xr_menu)
+    xr_menu.pause_requested.connect(_toggle_pause)
+    xr_menu.center_requested.connect(_center_player)
+    xr_rig.menu = xr_menu
 
 func _xr_depart() -> void:
-  if guardian.state == "defeat":
+  if finished and guardian.state in ["defeat", "escaped"]:
     get_tree().reload_current_scene()
   elif not finished and not guardian.blocks_controls():
     _depart()
@@ -642,9 +705,11 @@ func _make_cart() -> void:
       wheel.position = Vector3(x, 0.52, z)
       cart.add_child(wheel)
   _box(cart, Vector3(0, 0.79, 0.3), Vector3(1.25, 0.12, 0.75), mat_wood)
-  var handle := _box(cart, Vector3(-0.38, 1.2, -0.55), Vector3(0.1, 0.68, 0.12), mat_metal)
-  handle.rotation.x = 0.4
-  _box(cart, Vector3(-0.38, 1.53, -0.64), Vector3(0.48, 0.12, 0.14), mat_gold)
+  cart_controls = preload("res://scripts/cart_controls.gd").new()
+  cart_controls.name = "CartLevers"
+  cart.add_child(cart_controls)
+  cart_controls.drive_requested.connect(_apply_lever_drive)
+  cart_controls.brake_requested.connect(_apply_lever_brake)
   camera = Camera3D.new()
   camera.name = "DesktopCamera"
   camera.position = Vector3(0, 1.63, 0.63)
