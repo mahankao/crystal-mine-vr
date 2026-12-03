@@ -48,10 +48,16 @@ localized_name = "Aim pose"
 action_type = 3
 toplevel_paths = PackedStringArray("/user/hand/left", "/user/hand/right")
 
+[sub_resource type="OpenXRAction" id="OpenXRAction_haptic"]
+resource_name = "haptic"
+localized_name = "Mining impact"
+action_type = 4
+toplevel_paths = PackedStringArray("/user/hand/right")
+
 [sub_resource type="OpenXRActionSet" id="OpenXRActionSet_ngwcy"]
 resource_name = "godot"
 localized_name = "Godot action set"
-actions = [SubResource("OpenXRAction_route_straight"), SubResource("OpenXRAction_vfhwq"), SubResource("OpenXRAction_clvbf"), SubResource("OpenXRAction_3k6la"), SubResource("OpenXRAction_wdehm"), SubResource("OpenXRAction_e1frq"), SubResource("OpenXRAction_oi0ij"), SubResource("OpenXRAction_m08eo")]
+actions = [SubResource("OpenXRAction_haptic"), SubResource("OpenXRAction_route_straight"), SubResource("OpenXRAction_vfhwq"), SubResource("OpenXRAction_clvbf"), SubResource("OpenXRAction_3k6la"), SubResource("OpenXRAction_wdehm"), SubResource("OpenXRAction_e1frq"), SubResource("OpenXRAction_oi0ij"), SubResource("OpenXRAction_m08eo")]
 
 [sub_resource type="OpenXRIPBinding" id="OpenXRIPBinding_r3qn1"]
 action = SubResource("OpenXRAction_oi0ij")
@@ -117,9 +123,13 @@ binding_path = "/user/hand/left/input/thumbstick/click"
 action = SubResource("OpenXRAction_route_straight")
 binding_path = "/user/hand/right/input/thumbstick/click"
 
+[sub_resource type="OpenXRIPBinding" id="OpenXRIPBinding_haptic"]
+action = SubResource("OpenXRAction_haptic")
+binding_path = "/user/hand/right/output/haptic"
+
 [sub_resource type="OpenXRInteractionProfile" id="OpenXRInteractionProfile_7gr0f"]
 interaction_profile_path = "/interaction_profiles/oculus/touch_controller"
-bindings = [SubResource("OpenXRIPBinding_straight_left"), SubResource("OpenXRIPBinding_straight_right"), SubResource("OpenXRIPBinding_r3qn1"), SubResource("OpenXRIPBinding_n01b8"), SubResource("OpenXRIPBinding_pjtev"), SubResource("OpenXRIPBinding_nqyri"), SubResource("OpenXRIPBinding_rp8ih"), SubResource("OpenXRIPBinding_0uca0"), SubResource("OpenXRIPBinding_ckeh6"), SubResource("OpenXRIPBinding_538mi"), SubResource("OpenXRIPBinding_4uneg"), SubResource("OpenXRIPBinding_67o31"), SubResource("OpenXRIPBinding_akdt0"), SubResource("OpenXRIPBinding_xri1r"), SubResource("OpenXRIPBinding_etqcv"), SubResource("OpenXRIPBinding_og5pg")]
+bindings = [SubResource("OpenXRIPBinding_haptic"), SubResource("OpenXRIPBinding_straight_left"), SubResource("OpenXRIPBinding_straight_right"), SubResource("OpenXRIPBinding_r3qn1"), SubResource("OpenXRIPBinding_n01b8"), SubResource("OpenXRIPBinding_pjtev"), SubResource("OpenXRIPBinding_nqyri"), SubResource("OpenXRIPBinding_rp8ih"), SubResource("OpenXRIPBinding_0uca0"), SubResource("OpenXRIPBinding_ckeh6"), SubResource("OpenXRIPBinding_538mi"), SubResource("OpenXRIPBinding_4uneg"), SubResource("OpenXRIPBinding_67o31"), SubResource("OpenXRIPBinding_akdt0"), SubResource("OpenXRIPBinding_xri1r"), SubResource("OpenXRIPBinding_etqcv"), SubResource("OpenXRIPBinding_og5pg")]
 
 [resource]
 action_sets = [SubResource("OpenXRActionSet_ngwcy")]

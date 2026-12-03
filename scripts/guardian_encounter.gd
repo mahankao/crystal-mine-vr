@@ -494,38 +494,45 @@ func _show_options() -> void:
   var camera: Camera3D = game.get_view_camera()
   var forward := -camera.global_basis.z
   forward.y = 0
+  if forward.length_squared() < 0.12:
+    forward = -game.cart.global_basis.z
   forward = forward.normalized()
-  trial_root.global_position = camera.global_position + forward * 1.15 - Vector3.UP * 0.25
+  var physical: bool = game.xr_active and game.xr_rig.physical_interactions
+  var reach := 0.62 if physical else 1.15
+  var height := 0.37 if physical else 0.25
+  trial_root.global_position = camera.global_position + forward * reach - Vector3.UP * height
   trial_root.rotation.y = atan2(-forward.x, -forward.z)
-  trial_label = _label("", Vector3(0, 0.60, 0), 0.0015)
+  trial_label = _label("", Vector3(0, 0.46 if physical else 0.60, 0), 0.0008 if physical else 0.0015)
   trial_root.add_child(trial_label)
   var options: Array = memory.options()
   for i in range(options.size()):
     var choice := Node3D.new()
     choice.name = "Choice_%d" % (i + 1)
     choice.set_meta("guardian_choice", i)
-    choice.position = Vector3((i - 2) * 0.37, 0, 0)
+    choice.position = Vector3((i - 2) * (0.18 if physical else 0.37), 0, 0)
     trial_root.add_child(choice)
-    game._crystal_mesh(choice, Vector3.ZERO, 0.12, 0.36, options[i].color)
+    game._crystal_mesh(choice, Vector3.ZERO, 0.067 if physical else 0.12, 0.20 if physical else 0.36, options[i].color)
     choice.get_child(0).material_override.no_depth_test = true
     var collision := Area3D.new()
     collision.collision_layer = 4
     collision.collision_mask = 0
     var shape := CollisionShape3D.new()
     var sphere := SphereShape3D.new()
-    sphere.radius = 0.18
+    sphere.radius = 0.10 if physical else 0.18
     shape.shape = sphere
-    shape.position.y = 0.18
+    shape.position.y = 0.10 if physical else 0.18
     collision.add_child(shape)
     choice.add_child(collision)
-    var caption := _label("%d\n%s" % [i + 1, options[i].name], Vector3(0, -0.13, 0), 0.0011)
-    caption.width = 260
+    var caption_text: String = options[i].name if physical else "%d\n%s" % [i + 1, options[i].name]
+    var caption := _label(caption_text, Vector3(0, -0.09 if physical else -0.13, 0), 0.00075 if physical else 0.0011)
+    caption.width = 220 if physical else 260
     caption.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
     caption.no_depth_test = true
     choice.add_child(caption)
     choices.append(choice)
   selected_choice = 0
-  select_choice(0)
+  if not physical:
+    select_choice(0)
   if game.xr_active:
     game.xr_rig.set_trial_targets(choices)
     # The golem's body can remain across the rails. Its receiving ring stays
@@ -537,7 +544,7 @@ func _show_options() -> void:
     delivery_zone.mesh = ring
     delivery_zone.material_override = game._mat(Color("e9b86b"), 0.15, true)
     trial_root.add_child(delivery_zone)
-    delivery_zone.position = Vector3(0, -0.02, 0.67)
+    delivery_zone.position = Vector3(0, -0.15, 0.28) if physical else Vector3(0, -0.02, 0.67)
     var prompt := _label("Передать", Vector3(0, -0.11, 0), 0.0009)
     delivery_zone.add_child(prompt)
     game.xr_rig.set_delivery_target(delivery_zone)
@@ -603,7 +610,7 @@ func _defeat(reason: String) -> void:
   golem.play_state("attack")
   game.finished = true
   defeat_label.text = "ПОРАЖЕНИЕ\n%s\nR — начать заново" % reason
-  vr_defeat.text = "ПОРАЖЕНИЕ\n%s\nA / X — начать заново" % reason
+  vr_defeat.text = "ПОРАЖЕНИЕ\n%s\nНовая поездка доступна на экранчике" % reason
   _set_state("attacking")
 
 func escape() -> void:

@@ -35,6 +35,7 @@ func run() -> void:
 		}
 		for path in expected:
 			check(bound_actions.get(prefix + path) == expected[path], "Touch binding: " + prefix + path)
+	check(bound_actions.get("/user/hand/right/output/haptic") == "haptic", "Touch haptic output is bound")
 	var world := Node3D.new()
 	root.add_child(world)
 	var rig = load("res://scenes/XRRig.tscn").instantiate()

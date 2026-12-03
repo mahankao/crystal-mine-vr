@@ -11,6 +11,37 @@ const SWITCH_WINDOW := 12.0
 const SWITCH_LOCK := 2.0
 const STRAIGHT_ANGLE := 0.6
 const TURN_SPEED := 1.8
+const CART_HALF_EXTENTS := Vector3(0.88, 1.0, 1.16)
+const CART_SWEEP_CENTER := Vector3.UP * 1.20
+const ORE_SCALE := 0.34
+
+@export_group("VR Mining")
+@export_range(0.10, 2.0) var strike_speed := 0.40
+@export_range(0.015, 0.12) var pick_head_radius := 0.055
+@export_range(2, 3) var strikes_to_break := 3
+@export_range(0.10, 0.45) var strike_interval := 0.20
+@export_group("VR Levers")
+@export_range(0.08, 0.30) var lever_grab_radius := 0.19
+@export_range(0.08, 0.32) var lever_stroke_length := 0.17
+@export_group("VR Steering")
+@export_range(0.10, 1.0) var turn_dwell := 0.32
+@export_range(0.40, 2.0) var reverse_dwell := 0.90
+@export_range(10.0, 55.0) var gaze_cone_degrees := 33.0
+@export_range(10.0, 45.0) var rear_cone_degrees := 28.0
+
+var intro_open := false
+var previous_pick_tips := PackedVector3Array()
+var pick_tips: Array[Marker3D] = []
+var ore_damage := {}
+var loose_crystals := {}
+var impact_audio: AudioStreamPlayer3D
+var gaze_candidate := -1
+var gaze_clock := 0.0
+var rear_clock := 0.0
+var rear_armed := true
+var reverse_pending := false
+var reverse_speed := 0.0
+var last_strike_usec := 0
 
 var layout: Dictionary
 var neighbors := {}
@@ -58,6 +89,7 @@ var inventory: RichTextLabel
 var hud_panel: PanelContainer
 var desktop_menu: VBoxContainer
 var desktop_menu_button: Button
+var desktop_resume: Button
 var xr_menu: Node3D
 var cart_controls: Node3D
 var support_bodies: Array[StaticBody3D] = []
@@ -99,6 +131,8 @@ func _ready() -> void:
   guardian = $GuardianEncounter
   guardian.configure(self)
   _arrive()
+  if DisplayServer.get_name() != "headless":
+    _begin_intro()
 
 func _process(delta: float) -> void:
   if get_tree().paused:
@@ -107,6 +141,14 @@ func _process(delta: float) -> void:
     guardian.advance(delta)
   if not finished:
     elapsed += delta
+  if xr_active and xr_rig.physical_interactions:
+    if guardian.blocks_controls() or finished:
+      reverse_pending = false
+      _clear_gaze()
+    else:
+      _update_gaze(-get_view_camera().global_basis.z, delta)
+      if reverse_pending and speed <= 0.01:
+        _reverse_route()
   if moving and not guardian.freezes_cart():
     if speed > 0.01:
       var look_distance := minf(travel_length, travel_distance + speed * speed / (2.0 * ACCELERATION) + 0.25)
@@ -117,7 +159,7 @@ func _process(delta: float) -> void:
       var look_position := travel_points[look_segment].lerp(travel_points[look_segment + 1], look_fraction)
       var look_direction := travel_points[look_segment + 1] - travel_points[look_segment]
       var look_pose := global_transform * Transform3D(Basis(Vector3.UP, atan2(-look_direction.x, -look_direction.z)), look_position)
-      if _support_sweep(cart.global_transform, look_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25):
+      if _support_sweep(cart.global_transform, look_pose, CART_HALF_EXTENTS, CART_SWEEP_CENTER):
         requested_speed = 0.0
         _set_status("Впереди крепь: плавное торможение перед препятствием.")
     var braking_speed := SPEED
@@ -148,7 +190,7 @@ func _process(delta: float) -> void:
     if xr_active and xr_rig.comfort_keep_world_heading:
       next_head = view.global_transform
       next_head.origin += next_pose * xr_rig.SEAT - cart.to_global(xr_rig.SEAT)
-    if _support_sweep(cart.global_transform, next_pose, Vector3(1.0, 1.05, 1.3), Vector3.UP * 1.25) or _support_sweep(view.global_transform, next_head, Vector3.ONE * 0.2):
+    if _support_sweep(cart.global_transform, next_pose, CART_HALF_EXTENTS, CART_SWEEP_CENTER) or _support_sweep(view.global_transform, next_head, Vector3.ONE * 0.2):
       speed = 0.0
       requested_speed = 0.0
       _set_status("Крепь перекрывает проезд. Вагонетка остановлена; отведите голову от балки перед продолжением.")
@@ -158,7 +200,7 @@ func _process(delta: float) -> void:
       travel_segment = next_segment
       cart.position = next_position
       cart.rotation.y = next_yaw
-    if travel_length - travel_distance <= 0.001 and guardian.state != "braking":
+    if travel_length - travel_distance <= 0.001 and guardian.state != "braking" and not reverse_pending:
       current_node = target_node
       if queued_route >= 0:
         visited[current_node] = true
@@ -168,6 +210,12 @@ func _process(delta: float) -> void:
         speed = 0.0
         _arrive()
   marker.visible = not moving and not finished and not guardian.blocks_controls()
+  if xr_active and xr_rig.physical_interactions and moving and queued_route >= 0 and not reverse_pending and not guardian.blocks_controls() and travel_length - travel_distance <= SWITCH_WINDOW:
+    var branch := _route_between(target_node, queued_route)
+    var waypoint := mini(6, branch.size() - 2)
+    marker.position = branch[waypoint] + Vector3.UP * 0.34
+    marker.rotation.y = _track_yaw(branch[waypoint + 1] - branch[waypoint])
+    marker.show()
   var head := get_view_camera().global_transform
   safety_opacity = move_toward(safety_opacity, 1.0 if _support_sweep(head, head, Vector3.ONE * 0.16) else 0.0, delta * 3.0)
   guardian.set_safety_occlusion(safety_opacity)
@@ -301,7 +349,7 @@ func _junction_hint() -> String:
       labels.append("[%s]" % label if route == queued_route else label)
   if travel_length - travel_distance <= SWITCH_LOCK:
     return "Путь выбран · " + "  ".join(labels)
-  return ("Стик ← / → · клик ↑" if xr_active else "A ← / Q ↑ / D →") + "   " + "  ".join(labels)
+  return ("Направление" if xr_active else "A ← / Q ↑ / D →") + "   " + "  ".join(labels)
 
 func _direction_name(id: int) -> String:
   var angle := _relative_angle(id)
@@ -313,6 +361,8 @@ func _direction_name(id: int) -> String:
 
 func _depart() -> void:
   if finished or guardian.blocks_controls():
+    return
+  if xr_active and xr_rig.physical_interactions and remaining[layout.entrance] > 0:
     return
   if moving:
     requested_speed = SPEED
@@ -341,7 +391,7 @@ func _start_route(destination: int) -> void:
 
 func _ride_controls() -> String:
   if xr_active:
-    return "Рычаги «Ход» и «Тормоз» · стик — скорость и путь · B/Y — добыть"
+    return "Смотрите в нужный тоннель"
   return "W / S — скорость · B — стоп · A / Q / D — путь · E — добыть"
 
 func _adjust_speed(step: int) -> void:
@@ -354,6 +404,8 @@ func _adjust_speed(step: int) -> void:
   requested_speed = clampf(requested_speed + step * (SPEED / 4.0), 0.0, SPEED)
 
 func _apply_lever_drive() -> void:
+  if reverse_pending:
+    return
   if moving:
     _adjust_speed(1)
   else:
@@ -395,6 +447,10 @@ func _support_sweep(from: Transform3D, to: Transform3D, half_size: Vector3, cent
 
 func _arrive() -> void:
   cart.position = layout.points[current_node]
+  previous_pick_tips.clear()
+  _clear_gaze()
+  if xr_active and xr_rig.physical_interactions:
+    _place_reachable_ore()
   visited[current_node] = true
   var choices := _options()
   selected_index = 0
@@ -410,15 +466,20 @@ func _arrive() -> void:
     if crystals >= CRYSTAL_GOAL or guardian.last_chance:
       finished = true
       guardian.escape()
-      var restart := "A / X — новая поездка" if xr_active else "R — новая поездка"
+      var restart := "Новая поездка доступна в меню" if xr_active else "R — новая поездка"
       _set_status("ВЫ ПОКИНУЛИ ШАХТУ! Добыто %d кристаллов · путь %.0f м\n%s" % [crystals, total_distance, restart])
     else:
       _set_status("Вы нашли выход! Для подъёма нужно ещё %d кристаллов. Можно вернуться в штольни." % (CRYSTAL_GOAL - crystals))
   elif current_node in layout.ore:
-    var mine := "B/Y" if xr_active else "E / Пробел"
-    var depart := "A/X" if xr_active else "W"
+    var mine := "ударьте киркой" if xr_active else "E / Пробел"
+    var depart := "рычаг «Ход»" if xr_active else "W"
     if remaining[current_node] > 0:
-      _set_status("%s · %s — добыть · %s — ехать" % [layout.ore[current_node][0], mine, depart])
+      if xr_active and loose_crystals.has(current_node):
+        _set_status("Возьмите осколок")
+      elif xr_active:
+        _set_status("%s · %s" % [layout.ore[current_node][0], mine])
+      else:
+        _set_status("%s · %s — добыть · %s — ехать" % [layout.ore[current_node][0], mine, depart])
     else:
       _set_status("Кристалл собран · %s — ехать" % depart)
   else:
@@ -449,12 +510,13 @@ func _mine() -> void:
   guardian.record_crystal(current_node)
   var deposit: Node3D = ore_nodes[current_node]
   deposit.get_child(remaining[current_node]).visible = false
-  if pick_tween and pick_tween.is_running():
-    pick_tween.kill()
-  pickaxe.rotation_degrees = Vector3(-25, -15, -25)
-  pick_tween = create_tween()
-  pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
-  pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
+  if not xr_active:
+    if pick_tween and pick_tween.is_running():
+      pick_tween.kill()
+    pickaxe.rotation_degrees = Vector3(-25, -15, -25)
+    pick_tween = create_tween()
+    pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(35, -15, 18), 0.14)
+    pick_tween.tween_property(pickaxe, "rotation_degrees", Vector3(-25, -15, -25), 0.25)
   if current_node == layout.entrance:
     _set_status("Первый кристалл собран. Для выхода нужно 9 кристаллов. " + _ride_controls())
     return
@@ -563,6 +625,7 @@ func _make_ui() -> void:
   instructions.text = "Соберите 9 кристаллов и найдите выход.\nW / S — скорость, B — тормоз, A / Q / D — выбор пути.\nE — добыть на остановке. У Хранителя выберите кристалл и нажмите E."
   desktop_menu.add_child(instructions)
   var resume := Button.new()
+  desktop_resume = resume
   resume.text = "Продолжить игру"
   resume.pressed.connect(_toggle_pause)
   desktop_menu.add_child(resume)
@@ -571,8 +634,24 @@ func _make_ui() -> void:
   center.pressed.connect(_center_player)
   desktop_menu.add_child(center)
 
+func _begin_intro() -> void:
+  intro_open = true
+  _set_paused(true)
+  desktop_resume.text = "Понятно"
+  if xr_active:
+    xr_menu.set_intro(true)
+
 func _toggle_pause() -> void:
-  var paused := not get_tree().paused
+  if intro_open:
+    intro_open = false
+    desktop_resume.text = "Продолжить игру"
+    if xr_active:
+      xr_menu.set_intro(false)
+  _set_paused(not get_tree().paused)
+
+func _set_paused(paused: bool) -> void:
+  previous_pick_tips.clear()
+  _clear_gaze()
   get_tree().paused = paused
   xr_rig.set_gameplay_paused(paused)
   desktop_menu.visible = paused
@@ -613,8 +692,9 @@ func _update_ui() -> void:
   if guardian.last_chance and not finished and not guardian.blocks_controls():
     info.text += "   Последний шанс · к выходу"
   if xr_active:
+    xr_menu.set_finished(finished and guardian.state in ["defeat", "escaped"])
     xr_hud.visible = guardian.state not in ["trial", "attacking", "defeat"]
-    xr_hud.text = "%d / %d кристаллов\n%s\n%s\n%s" % [crystals, CRYSTAL_GOAL, _inventory_text(false), info.text, status.text]
+    xr_hud.text = "%d / %d кристаллов\n%s" % [crystals, CRYSTAL_GOAL, status.text if not moving or finished else info.text]
   hud_panel.offset_top = -maxf(178.0, hud_panel.get_child(0).get_combined_minimum_size().y + 20.0)
 
 func _collected_counts() -> Dictionary:
@@ -649,10 +729,24 @@ func _make_xr_rig() -> void:
   xr_rig.speed_adjust_requested.connect(_adjust_speed)
   xr_rig.mine_requested.connect(_xr_mine)
   xr_rig.choice_requested.connect(func(index: int): guardian.submit_answer(index))
+  xr_rig.pickup_requested.connect(_pick_up_ore)
   if xr_active:
+    xr_rig.physical_interactions = true
     $DesktopHUD.hide()
-    pickaxe.reparent(xr_rig.right_hand, false)
-    pickaxe.position = Vector3(0, -0.05, -0.1)
+    pickaxe.reparent(xr_rig.get_tool_hand(), false)
+    pickaxe.position = Vector3(0, -0.05, -0.08)
+    pickaxe.rotation_degrees = Vector3(-20, 0, 0)
+    var model := pickaxe.get_node("CreativeTrioPickaxe") as Node3D
+    model.scale = Vector3.ONE * 0.42
+    model.position.y = 0.35
+    for x in [-0.24, 0.0, 0.24]:
+      var tip := Marker3D.new()
+      pickaxe.add_child(tip)
+      tip.position = Vector3(x, 0.43, 0)
+      pick_tips.append(tip)
+    impact_audio = AudioStreamPlayer3D.new()
+    cart.add_child(impact_audio)
+    impact_audio.stream = _make_impact_sound()
     xr_hud = Label3D.new()
     xr_hud.pixel_size = 0.0008
     xr_hud.font_size = 26
@@ -664,6 +758,7 @@ func _make_xr_rig() -> void:
     get_view_camera().add_child(xr_menu)
     xr_menu.pause_requested.connect(_toggle_pause)
     xr_menu.center_requested.connect(_center_player)
+    xr_menu.restart_requested.connect(_xr_depart)
     xr_rig.menu = xr_menu
 
 func _xr_depart() -> void:
@@ -686,12 +781,12 @@ func _make_cart() -> void:
   cart.name = "Minecart"
   cart.position = layout.points[layout.entrance]
   add_child(cart)
-  _box(cart, Vector3(0, 0.55, 0), Vector3(1.65, 0.24, 2.45), mat_metal)
-  _box(cart, Vector3(0, 0.91, 1.1), Vector3(1.75, 0.76, 0.18), mat_wood)
-  for x in [-0.83, 0.83]:
-    _box(cart, Vector3(x, 0.88, 0), Vector3(0.16, 0.75, 2.4), mat_wood)
-  _box(cart, Vector3(0, 0.95, -1.15), Vector3(1.75, 0.7, 0.16), mat_wood)
-  for x in [-0.9, 0.9]:
+  _box(cart, Vector3(0, 0.55, 0), Vector3(1.43, 0.22, 2.19), mat_metal)
+  _box(cart, Vector3(0, 0.84, 0.99), Vector3(1.51, 0.62, 0.16), mat_wood)
+  for x in [-0.72, 0.72]:
+    _box(cart, Vector3(x, 0.88, 0), Vector3(0.15, 0.62, 2.12), mat_wood)
+  _box(cart, Vector3(0, 0.85, -1.02), Vector3(1.51, 0.61, 0.16), mat_wood)
+  for x in [-0.79, 0.79]:
     for z in [-0.76, 0.76]:
       var wheel := MeshInstance3D.new()
       var cylinder := CylinderMesh.new()
@@ -704,15 +799,17 @@ func _make_cart() -> void:
       wheel.rotation.z = PI / 2.0
       wheel.position = Vector3(x, 0.52, z)
       cart.add_child(wheel)
-  _box(cart, Vector3(0, 0.79, 0.3), Vector3(1.25, 0.12, 0.75), mat_wood)
+  _box(cart, Vector3(0, 0.79, 0.3), Vector3(1.10, 0.12, 0.68), mat_wood)
   cart_controls = preload("res://scripts/cart_controls.gd").new()
   cart_controls.name = "CartLevers"
+  cart_controls.grab_radius = lever_grab_radius
+  cart_controls.stroke_length = lever_stroke_length
   cart.add_child(cart_controls)
   cart_controls.drive_requested.connect(_apply_lever_drive)
   cart_controls.brake_requested.connect(_apply_lever_brake)
   camera = Camera3D.new()
   camera.name = "DesktopCamera"
-  camera.position = Vector3(0, 1.63, 0.63)
+  camera.position = preload("res://scripts/xr_rig.gd").SEAT
   camera.current = true
   camera.fov = 95.0
   cart.add_child(camera)
@@ -783,3 +880,194 @@ func _mat(color: Color, metallic := 0.0, glow := false) -> StandardMaterial3D:
     material.emission = color
     material.emission_energy_multiplier = 1.4
   return material
+
+func _clear_gaze() -> void:
+  gaze_candidate = -1
+  gaze_clock = 0.0
+  rear_clock = 0.0
+
+func _update_gaze(view_direction: Vector3, delta: float) -> void:
+  view_direction.y = 0.0
+  if view_direction.length_squared() < 0.12:
+    _clear_gaze()
+    return
+  var look := view_direction.normalized()
+  var travel_forward: Vector3 = -cart.global_basis.z
+  if moving:
+    travel_forward = global_basis * (travel_points[travel_segment + 1] - travel_points[travel_segment])
+    travel_forward.y = 0.0
+    travel_forward = travel_forward.normalized()
+    var alignment := look.dot(travel_forward)
+    if alignment > 0.45:
+      rear_armed = true
+    if not reverse_pending and rear_armed and alignment <= -cos(deg_to_rad(rear_cone_degrees)):
+      rear_clock += delta
+      if rear_clock >= reverse_dwell:
+        reverse_pending = true
+        reverse_speed = requested_speed
+        requested_speed = 0.0
+        rear_armed = false
+      gaze_candidate = -1
+      gaze_clock = 0.0
+      return
+  rear_clock = 0.0
+  if reverse_pending:
+    return
+  var options: Array
+  var station := current_node
+  if moving:
+    if travel_length - travel_distance > SWITCH_WINDOW or travel_length - travel_distance <= SWITCH_LOCK:
+      gaze_candidate = -1
+      gaze_clock = 0.0
+      return
+    station = target_node
+    options = junction_routes.values()
+  else:
+    options = _options()
+  var best := cos(deg_to_rad(gaze_cone_degrees))
+  var candidate := -1
+  for id in options:
+    var route := _route_between(station, id)
+    var direction := global_basis * (route[mini(6, route.size() - 1)] - route[0])
+    direction.y = 0.0
+    var alignment := look.dot(direction.normalized())
+    if alignment > best:
+      best = alignment
+      candidate = id
+  if candidate != gaze_candidate:
+    gaze_candidate = candidate
+    gaze_clock = 0.0
+  if candidate < 0:
+    return
+  gaze_clock += delta
+  var confirm_time := reverse_dwell if look.dot(travel_forward) < -0.7 else turn_dwell
+  if gaze_clock - delta >= confirm_time or gaze_clock < confirm_time:
+    return
+  if moving:
+    _queue_route(candidate)
+  else:
+    selected_index = options.find(candidate)
+    _update_marker()
+
+func _reverse_route() -> void:
+  reverse_pending = false
+  speed = 0.0
+  var previous_origin := current_node
+  var distance_from_target := travel_length - travel_distance
+  current_node = target_node
+  _start_route(previous_origin)
+  travel_distance = clampf(distance_from_target, 0.0, travel_length)
+  while travel_segment < travel_points.size() - 2 and travel_distances[travel_segment + 1] < travel_distance:
+    travel_segment += 1
+  requested_speed = reverse_speed
+  _clear_gaze()
+
+func _physics_process(delta: float) -> void:
+  if not xr_active or pick_tips.is_empty():
+    return
+  if moving or finished or guardian.blocks_controls() or not xr_rig.can_swing() or remaining.get(current_node, 0) <= 0:
+    previous_pick_tips.clear()
+    return
+  var tips := PackedVector3Array()
+  var struck := false
+  for i in range(pick_tips.size()):
+    var world_tip := pick_tips[i].global_position
+    tips.append(cart.to_local(world_tip))
+    if not struck and i < previous_pick_tips.size():
+      struck = _strike_ore(cart.to_global(previous_pick_tips[i]), world_tip, delta)
+  previous_pick_tips = tips
+
+func _place_reachable_ore() -> void:
+  var deposit: Node3D = ore_nodes.get(current_node)
+  if not is_instance_valid(deposit) or remaining[current_node] <= 0:
+    return
+  deposit.global_basis = cart.global_basis
+  deposit.global_position = cart.to_global(Vector3(0.58, 0.91, 0.12))
+  for i in range(int(layout.ore[current_node][1])):
+    var crystal: Node3D = deposit.get_child(i)
+    crystal.position = Vector3.ZERO
+    crystal.scale = Vector3.ONE * ORE_SCALE
+
+func _strike_ore(from: Vector3, to: Vector3, delta: float) -> bool:
+  if get_tree().paused or moving or finished or guardian.blocks_controls() or delta <= 0.0:
+    return false
+  if remaining.get(current_node, 0) <= 0 or loose_crystals.has(current_node):
+    return false
+  var distance := from.distance_to(to)
+  if distance < strike_speed * delta or distance > 0.65:
+    return false
+  var crystal: Node3D = ore_nodes[current_node].get_child(remaining[current_node] - 1)
+  var padding := pick_head_radius / crystal.global_basis.get_scale().x
+  var volume := AABB(Vector3(-0.42, 0.04, -0.42), Vector3(0.84, 1.31, 0.84)).grow(padding)
+  var local_from := crystal.to_local(from)
+  var local_to := crystal.to_local(to)
+  if volume.has_point(local_from) or volume.intersects_segment(local_from, local_to) == null:
+    return false
+  var now := Time.get_ticks_usec()
+  if last_strike_usec > 0 and now - last_strike_usec < strike_interval * 1000000.0:
+    return false
+  last_strike_usec = now
+  var damage: int = ore_damage.get(current_node, 0) + 1
+  ore_damage[current_node] = damage
+  if is_instance_valid(impact_audio):
+    impact_audio.global_position = crystal.global_position
+    impact_audio.pitch_scale = 1.0 + damage * 0.12
+    impact_audio.play()
+    var controller: XRController3D = xr_rig.get_tool_hand()
+    if controller.get_is_active():
+      controller.trigger_haptic_pulse("haptic", 0.0, 0.55, 0.075, 0.0)
+  if damage >= strikes_to_break:
+    crystal.hide()
+    var shard := Node3D.new()
+    ore_nodes[current_node].add_child(shard)
+    shard.position = Vector3(0, 0.15, 0)
+    _crystal_mesh(shard, Vector3.ZERO, 0.075, 0.20, layout.ore[current_node][2])
+    loose_crystals[current_node] = shard
+    _set_status("Возьмите осколок")
+  else:
+    _show_ore_damage(crystal, damage)
+  return true
+
+func _show_ore_damage(crystal: Node3D, damage: int) -> void:
+  var cracks := ImmediateMesh.new()
+  cracks.surface_begin(Mesh.PRIMITIVE_LINES, _mat(Color("fff1d2"), 0.0, true))
+  for i in range(6):
+    var angle := TAU * float(i) / 6.0
+    var next_angle := angle + TAU / 6.0
+    var y := 0.38 + damage * 0.19
+    var a := Vector3(cos(angle) * 0.42, y, sin(angle) * 0.42)
+    var b := Vector3(cos(next_angle) * 0.42, y, sin(next_angle) * 0.42)
+    var middle := (a + b) * 0.5 + Vector3.UP * (0.12 if i % 2 == 0 else -0.08)
+    cracks.surface_add_vertex(a)
+    cracks.surface_add_vertex(middle)
+    cracks.surface_add_vertex(middle)
+    cracks.surface_add_vertex(b)
+  cracks.surface_end()
+  var marks := MeshInstance3D.new()
+  marks.mesh = cracks
+  crystal.add_child(marks)
+  crystal.get_child(0).material_override.emission_energy_multiplier = 1.0 + damage * 0.4
+
+func _pick_up_ore(at: Vector3) -> void:
+  if moving or guardian.blocks_controls() or get_tree().paused:
+    return
+  var shard: Node3D = loose_crystals.get(current_node)
+  if not is_instance_valid(shard) or at.distance_to(shard.to_global(Vector3.UP * 0.10)) > 0.20:
+    return
+  loose_crystals.erase(current_node)
+  ore_damage.erase(current_node)
+  shard.queue_free()
+  _mine()
+
+func _make_impact_sound() -> AudioStreamWAV:
+  var sound := AudioStreamWAV.new()
+  sound.format = AudioStreamWAV.FORMAT_16_BITS
+  sound.mix_rate = 22050
+  var audio := PackedByteArray()
+  audio.resize(3960 * 2)
+  for i in range(3960):
+    var t := float(i) / sound.mix_rate
+    var tone := sin(TAU * 900.0 * t) + 0.55 * sin(TAU * 2137.0 * t) + 0.35 * sin(TAU * 3671.0 * t)
+    audio.encode_s16(i * 2, int(tone * 11000.0 * exp(-t * 44.0)))
+  sound.data = audio
+  return sound

@@ -24,7 +24,9 @@ func _run() -> void:
   var brake: Vector3 = controls.grips[1].global_position
   check(drive.distance_to(game.cart.to_global(rig.SEAT)) < 0.7 and brake.distance_to(game.cart.to_global(rig.SEAT)) < 0.7, "Both grips are next to the seat")
   check(controls.try_grab(rig.right_hand, drive + Vector3.RIGHT * 0.15), "Grip volume extends past the metal handle")
-  controls.move_grip(drive - Vector3.RIGHT * 0.15 - game.cart.global_basis.z * 0.16, 0.05)
+  controls.move_grip(drive + Vector3.RIGHT * 0.15 - Vector3.UP * 0.16, 0.05)
+  check(not game.moving, "A half stroke does not depart")
+  controls.move_grip(drive + Vector3.RIGHT * 0.15, 0.05)
   check(game.moving and game.speed == 0.0, "Drive stroke requests movement without a speed jump")
   game._process(0.15)
   check(game.speed > 0.0 and game.speed < game.SPEED, "Cart accelerates smoothly")

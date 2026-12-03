@@ -6,6 +6,7 @@ signal route_step_requested(step: int)
 signal speed_adjust_requested(step: int)
 signal mine_requested
 signal choice_requested(index: int)
+signal pickup_requested(at: Vector3)
 signal select_requested(ray_origin: Vector3, ray_direction: Vector3)
 
 @export var comfort_keep_world_heading := true
@@ -17,12 +18,14 @@ signal select_requested(ray_origin: Vector3, ray_direction: Vector3)
 @onready var left_hand: XRController3D = $LeftHand
 @onready var right_hand: XRController3D = $RightHand
 
-const SEAT := Vector3(0, 1.63, 0.63)
-const SEAT_RANGE := Vector3(0.42, 0.30, 0.31)
+const SEAT := Vector3(0, 1.54, 0.52)
+const SEAT_RANGE := Vector3(0.34, 0.26, 0.26)
 var cart_controls: Node3D
 var menu: Node3D
 var gameplay_paused := false
+var physical_interactions := false
 var _seat_initialized := false
+var _manual_centering := false
 var _seated_tracking_origin := Vector3.ZERO
 var _seat_correction := Vector3.ZERO
 var _grip_poses := {}
@@ -91,6 +94,12 @@ func _grip_position(hand: XRController3D) -> Vector3:
 	var grip_pose: XRController3D = _grip_poses[hand]
 	return grip_pose.global_position if grip_pose.get_is_active() else hand.global_position
 
+func get_tool_hand() -> XRController3D:
+	return _grip_poses[right_hand]
+
+func can_swing() -> bool:
+	return not _manual_centering and get_tool_hand().get_is_active() and (not is_instance_valid(cart_controls) or cart_controls.hand != right_hand) and _holding_hand != right_hand
+
 func center_player() -> void:
 	_restore_held()
 	if is_instance_valid(cart_controls) and cart_controls.held >= 0:
@@ -99,6 +108,7 @@ func center_player() -> void:
 	var centered := SEAT - basis * _seated_tracking_origin
 	if _seat_initialized:
 		_seat_correction = position - centered
+		_manual_centering = true
 	else:
 		position = centered
 		_seat_initialized = true
@@ -110,6 +120,8 @@ func _stabilize_seat(delta: float) -> void:
 	var bounded := offset.clamp(-SEAT_RANGE, SEAT_RANGE)
 	_seat_correction = _seat_correction.lerp(bounded - offset, 1.0 - exp(-delta * 9.0))
 	position = SEAT - basis * _seated_tracking_origin + _seat_correction
+	if _seat_correction.distance_squared_to(bounded - offset) < 0.0004:
+		_manual_centering = false
 
 func _held_position() -> Vector3:
 	return _grip_position(_holding_hand) - _holding_hand.global_basis.z * 0.12
@@ -136,8 +148,10 @@ func _process(delta: float) -> void:
 			if is_instance_valid(cart_controls) and hand == cart_controls.hand:
 				_sticks_armed[key] = false
 				cart_controls.move_grip(_grip_position(hand), delta)
-			else:
+			elif not physical_interactions:
 				_handle_stick(key, stick)
+	if physical_interactions:
+		get_tool_hand().visible = get_tool_hand().get_is_active() and _holding_hand != right_hand and (not is_instance_valid(cart_controls) or cart_controls.hand != right_hand)
 	if is_instance_valid(menu):
 		menu.update_hover(left_hand, right_hand, pointer_distance)
 	if not gameplay_paused and is_instance_valid(_held) and is_instance_valid(_holding_hand):
@@ -175,10 +189,12 @@ func _on_button_pressed(action: String, hand: XRController3D) -> void:
 	if action in ["trigger_click", "select_button"]:
 		if is_instance_valid(menu) and menu.click(hand.global_position, -hand.global_basis.z, pointer_distance):
 			return
-		if not gameplay_paused:
+		if not gameplay_paused and not physical_interactions:
 			_pending_inputs.append({"hand": hand, "grab": false})
 		return
 	if gameplay_paused:
+		return
+	if physical_interactions and action != "grip_click":
 		return
 	match action:
 		"ax_button":
@@ -235,13 +251,15 @@ func _grab(hand: XRController3D) -> void:
 		return
 	if _targets.is_empty() and is_instance_valid(cart_controls) and cart_controls.try_grab(hand, _grip_position(hand)):
 		return
-	var target := _pointed_target(hand)
+	var target: Node3D
+	if not physical_interactions:
+		target = _pointed_target(hand)
 	if target == null:
-		var nearest := 0.28
+		var nearest := 0.20 if physical_interactions else 0.28
 		for candidate in _targets:
 			if not is_instance_valid(candidate) or not candidate.has_meta("guardian_choice"):
 				continue
-			var distance := candidate.to_global(Vector3.UP * 0.17).distance_to(_grip_position(hand))
+			var distance := candidate.to_global(Vector3.UP * (0.10 if physical_interactions else 0.17)).distance_to(_grip_position(hand))
 			if distance < nearest:
 				target = candidate
 				nearest = distance
@@ -250,6 +268,8 @@ func _grab(hand: XRController3D) -> void:
 		_held_transform = target.transform
 		_holding_hand = hand
 		_held.global_position = _held_position()
+	elif _targets.is_empty():
+		pickup_requested.emit(_grip_position(hand))
 
 func _restore_held() -> void:
 	if is_instance_valid(_held):
